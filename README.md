@@ -1,14 +1,29 @@
 # IPGW-AutoConnect
 
-IPGW-AutoConnect 是东北大学校园网的 Windows 自动登录工具，主要用于无人值守的实验室电脑和工作站。设备重启后即使停在 Windows 登录界面，程序也能在网络就绪后自动完成校园网认证。平时也可以挂在系统托盘里，定期检查掉线并尝试重连。
+东北大学校园网自动登录工具，支持 Windows、macOS 和 Linux。程序定期检查认证状态，掉线后尝试重连。Windows 可在登录桌面前自动联网，macOS 和 Linux 可在用户登录桌面后自动联网。
 
-[下载已发布的 Windows 版](https://github.com/sg1997k/IPGW-AutoConnect/releases/latest/download/IPGW-AutoConnect.zip) · [版本记录](https://github.com/sg1997k/IPGW-AutoConnect/releases)
+## 下载与首次使用（1.4.0）
+
+| 系统 | 下载 | 使用方法 |
+| --- | --- | --- |
+| Windows | [IPGW-AutoConnect.zip](https://github.com/sg1997k/IPGW-AutoConnect/releases/latest/download/IPGW-AutoConnect.zip) | 完整解压，保留同级 `assets/`，双击 `IPGW-AutoConnect.exe`。 |
+| macOS · Apple 芯片 | [IPGW-AutoConnect-macOS-arm64.zip](https://github.com/sg1997k/IPGW-AutoConnect/releases/latest/download/IPGW-AutoConnect-macOS-arm64.zip) | 解压后将 `IPGW-AutoConnect.app` 移到「应用程序」再打开。 |
+| macOS · Intel | [IPGW-AutoConnect-macOS-x86_64.zip](https://github.com/sg1997k/IPGW-AutoConnect/releases/latest/download/IPGW-AutoConnect-macOS-x86_64.zip) | 同上。 |
+| Linux · x86_64 | [IPGW-AutoConnect-Linux-x86_64.tar.gz](https://github.com/sg1997k/IPGW-AutoConnect/releases/latest/download/IPGW-AutoConnect-Linux-x86_64.tar.gz) | 完整解压，运行 `IPGW-AutoConnect/IPGW-AutoConnect`，保留可执行文件旁的 `_internal/`。 |
+
+macOS 版未经 Apple Developer ID 签名或公证，系统可能阻止打开。请核实下载来源，勿关闭系统安全机制。Linux 版在 Ubuntu 22.04 上构建，需图形桌面环境，其他发行版的兼容性未经验证。
+
+1. 将程序放到固定位置，用普通用户身份运行。输入东北大学统一身份认证账号（学号或工号）和密码，点击「保存设置」。
+2. 点击「立即重连」，确认界面显示「已认证在线」。
+3. 如需自动启动，Windows 打开「开机自动联网」并通过管理员授权。macOS 或 Linux 勾选「登录后自动联网」，分别使用 LaunchAgent 或 XDG 桌面自启动项，下次登录桌面时生效。
+
+[版本记录](https://github.com/sg1997k/IPGW-AutoConnect/releases)
 
 <img src="screenshot.png" width="370" alt="校园网和三档网络模式">
 
 ## 网络模式
 
-托盘程序启动后默认使用「智能选择」。在主窗口的三段按钮或托盘右键菜单中切换模式。要解除强制限制，选回「智能选择」即可。关闭窗口会缩到托盘，从托盘退出才会停止转发并尝试恢复原系统代理和本工具切换过的节点。
+桌面程序启动时默认尝试「智能选择」，会将系统 HTTP 和 HTTPS 代理临时指向本机转发端口。可在主窗口或菜单中切换模式。选回「智能选择」可解除整机限制，**退出程序**才会停止转发并尝试恢复原系统代理和本工具切换过的节点。
 
 | 模式 | 行为 |
 | --- | --- |
@@ -16,38 +31,37 @@ IPGW-AutoConnect 是东北大学校园网的 Windows 自动登录工具，主要
 | 智能选择 | 直连时按目标站点优先尝试 IPv6，失败后再试 IPv4。串联时仅对支持配对的节点自动选线。 |
 | 强制 IPv4 | 在整台电脑上阻止非回环 IPv6 流量。没有可用的 IPv4 线路时可能断网。 |
 
-**远程操作注意**　强制模式需要管理员授权，通过 Windows [动态 WFP 过滤会话](https://learn.microsoft.com/en-us/windows/win32/fwp/object-management)限制整机流量，可能中断远控、局域网、DNS 和校园网认证，也会影响 UDP 和忽略系统代理的程序。请在倒计时内点击「保留」，否则自动回到「智能选择」。确认后，即使上游代理不可用，限制仍然有效。退出程序或过滤辅助进程终止时解除限制。开机联网任务不启用强制模式。
+**远程操作注意**　强制模式需要管理员授权，可能中断远控、局域网、DNS 和校园网认证，也会影响 UDP 和忽略系统代理的程序。请在本机操作，确认网络正常后在倒计时内点击「保留」，否则程序会尝试回到「智能选择」。确认后，即使上游代理不可用，限制仍可能有效。
+
+- Windows 使用[动态 WFP 过滤会话](https://learn.microsoft.com/en-us/windows/win32/fwp/object-management)，退出程序或过滤辅助进程终止时解除限制。开机联网任务不启用强制模式。
+- Linux 需要桌面授权代理、`pkexec` 和 nftables（`nft`）。macOS 使用 PF，若系统授权接口不可用、现有 PF 规则或连接状态不兼容，程序会拒绝启用强制模式。
+- macOS 和 Linux 正常退出时会尝试移除临时过滤规则。若过滤辅助进程被强制终止（如 `SIGKILL`），规则可能残留。遇到清理失败或断网，请在本机检查系统代理和防火墙，必要时请管理员核对 Linux 的 `ipgw_` 前缀表或 macOS 的 `com.apple/000.ipgw_` 前缀锚点。
 
 ### 系统代理和 VPN
 
-- **打开本机代理**　Windows 系统代理指向本机 HTTP 或混合端口时，本工具自动把请求转给该代理，沿用其分流规则。即使没有配对节点也能串联。上游连接失败时不会绕过代理直连。
-- **关闭系统代理**　本工具自动改为直连目标站点。开关系统代理都无需重启。使用虚拟网卡的 VPN 仍按 Windows 路由转发，直连也可能经过 VPN。本工具无法指定所有 VPN 隧道的外层地址族。
-- **PAC、远端代理等不支持的配置**　本工具不接管，也不会擅自改为直连。
+自动设置系统代理支持 Windows、macOS 当前主网络服务（`networksetup`）和 Linux GNOME 桌面（`gsettings`），需系统允许读写代理设置。其他 Linux 桌面或权限不足时，网络模式可能不可用，校园网认证和掉线重连仍可单独运行。
 
-智能模式只转发使用 Windows 系统 HTTP / HTTPS 代理的请求。切换上游节点时，共用该节点组的其他应用也可能受影响。切换模式会断开本工具转发的旧连接，下载中断后需由原应用重试或续传。本工具不解密 HTTPS，也不会重放已发出的请求。托盘图标悬停显示本工具转发的接收量，不能用它推算账单。
+- **打开本机代理**　系统代理指向本机 HTTP 或混合端口时，本工具自动把请求转给该代理，沿用其分流规则。即使没有配对节点也能串联。上游连接失败时不会绕过代理直连。
+- **关闭系统代理**　本工具自动改为直连目标站点。开关系统代理都无需重启。使用虚拟网卡的 VPN 仍按系统路由转发，直连也可能经过 VPN。本工具无法指定所有 VPN 隧道的外层地址族。
+- **PAC、远端代理等不支持的配置**　本工具不接管，也不会擅自改为直连。macOS 和 GNOME 仅接管兼容的直连配置，或 HTTP 和 HTTPS 同时指向 `127.0.0.1` 或 `localhost` 同一端口的无认证代理。
+
+智能模式只转发使用系统 HTTP / HTTPS 代理的请求。切换上游节点时，共用该节点组的其他应用也可能受影响。切换模式会断开本工具转发的旧连接，下载中断后需由原应用重试或续传。本工具不解密 HTTPS，也不会重放已发出的请求。托盘图标悬停显示本工具转发的接收量，不能用它推算账单。
 
 直连且强制 IPv6 时，若本机无法解析公网域名，内置代理可通过 IPv6 向[阿里公共 DNS](https://www.alidns.com/)加密查询 AAAA 记录，不修改网卡的 DNS。
 
 ### 自动切换上游节点的条件
 
-以 Clash Verge 为例，自动切换的是**本机到代理服务器**的线路。即使这段使用 IPv6，代理服务器仍可访问只有 IPv4 的网站。
+以 Clash Verge Rev 为例，自动切换的是**本机到代理服务器**的线路。即使这段使用 IPv6，代理服务器仍可访问只有 IPv4 的网站。
 
-- 需能访问 [Mihomo 控制管道](https://wiki.metacubex.one/en/api/)，使用规则模式，`MATCH` 指向手动选择组。建议关闭 TUN 和系统代理守护，避免路由干扰或多个程序争用系统代理。
+- 需能访问 [Mihomo 本机控制接口](https://wiki.metacubex.one/en/api/)（Windows 命名管道，macOS 和 Linux 为 Unix 套接字），使用规则模式，`MATCH` 指向手动选择组。建议关闭 TUN 和系统代理守护，避免路由干扰或多个程序争用系统代理。
 - 当前节点需有同协议的另一条线路，名称仅末尾的 `4` 和 `6` 不同，如 `VPS-v4`、`VPS-v6`。服务器地址族必须相符。域名节点需明确指定 `ip-version: ipv4` 或 `ipv6`。
 - 配对成功后，强制模式选择对应节点。智能模式通过候选节点访问 Google 或华为的 HTTPS 204 检测地址，优先测试 IPv6，失败才测试 IPv4。两条线路都不可用时保留当前节点，定期复查，IPv6 恢复后切回。
 
-程序只读本地生效配置，通过本机接口切换节点，不改订阅文件。系统代理快照临时存放于当前用户的注册表 `HKCU\Software\IPGW-AutoConnect`。恢复时若发现用户已另行修改代理或切换节点，就不覆盖新设置。
+程序只读本地生效配置，通过本机接口切换节点，不改订阅文件。Windows 系统代理快照临时存放于当前用户的注册表 `HKCU\Software\IPGW-AutoConnect`。macOS 和 Linux 将代理快照和节点恢复记录保存在用户配置目录。恢复时若发现用户已另行修改代理或切换节点，就不覆盖新设置。
 
 [东北大学信网办指南第 5 条](https://xwb.neu.edu.cn/2019/0909/c10010a262842/page.htm)说明，校园网访问 IPv6 资源不计流量。智能模式可能使用计费的 IPv4，最终请以学校网关统计为准。使用网络服务时请遵守校园网规定。
 
-## 首次使用
-
-1. 下载并解压整个 ZIP 到固定目录，保留 `assets/` 与 `IPGW-AutoConnect.exe` 的相对位置。
-2. 双击 `IPGW-AutoConnect.exe`，输入东北大学统一身份认证账号（学号或工号）和密码，点击「保存设置」。
-3. 点击「立即重连」，确认界面显示已认证在线。
-4. 用于无人值守时，打开「开机自动联网」并通过 Windows 管理员授权。平时只需要掉线重连时，运行托盘程序即可。
-
-## 无人值守开机联网
+## Windows 无人值守开机联网
 
 「开机自动联网」会创建 Windows 计划任务。计算机启动时，任务以 `SYSTEM` 身份运行程序的无界面模式，在登录桌面前检查并恢复校园网认证。登录桌面后，程序可通过登录启动项缩小到系统托盘。
 
@@ -65,28 +79,48 @@ IPGW-AutoConnect 是东北大学校园网的 Windows 自动登录工具，主要
 
 - **自动重连**　按设定的分钟或小时间隔检查网络状态，检测到掉线后尝试重新认证。
 - **手动操作**　在界面保存设置、立即重连或注销当前校园网会话。状态区显示认证状态、上线时间、在线设备数、剩余流量和运行日志。
-- **系统托盘**　关闭窗口后程序会留在托盘。双击图标可重新打开设置，右键菜单可重连、刷新状态或退出托盘界面。
+- **Windows 系统托盘**　关闭窗口后程序会留在托盘。双击图标可重新打开设置，右键菜单可重连、刷新状态或退出托盘界面。
+- **macOS 和 Linux**　Qt 界面可从菜单栏、系统托盘或窗口右上角「···」操作。有托盘时关闭窗口会隐藏到后台，需从菜单选择「退出」才能停止程序。无托盘时关闭窗口即退出。
 
 校园网认证请求直连学校认证服务，不使用系统代理。统一身份认证页面使用 HTTPS 并校验证书。现有网关协议仍有 HTTP 环节，建议只在可信校园网络环境中使用。
 
-账号和密码保存在程序目录的 `config.json` 中，密码为明文。分享程序时请使用原始下载包，避免分享含有个人配置的运行目录。
+**密码以明文保存在 `config.json` 中。** 请勿分享该文件，分发程序请使用原始下载包。
+
+| 系统 | 配置目录 |
+| --- | --- |
+| Windows | `IPGW-AutoConnect.exe` 所在目录 |
+| macOS | `~/Library/Application Support/IPGW-AutoConnect/` |
+| Linux | `$XDG_CONFIG_HOME/ipgw-autoconnect/`，默认 `~/.config/ipgw-autoconnect/` |
 
 ## 更新、迁移与卸载
 
-托盘右键选择「检查更新」可立即查询 GitHub 上的最新正式版。有新版时，确认后会在浏览器打开本项目对应的发布页，供你查看说明和下载。程序不会自行安装或覆盖文件。
+在程序菜单中选择「检查更新」可立即查询 GitHub 上的最新正式版。有新版时，确认后会在浏览器打开本项目对应的发布页，供你查看说明和下载。程序不会自行安装或覆盖文件。
 
-托盘启动约 30 秒后会检查是否已到自动检查时间。每 24 小时最多自动查询一次，遇到新版本仅提醒一次。检查只请求公开的版本信息，不上传校园网账号或配置。开机无界面任务不检查更新。
+桌面程序启动约 30 秒后会检查是否已到自动检查时间。每 24 小时最多自动查询一次，遇到新版本仅提醒一次。检查只请求公开的版本信息，不上传校园网账号或配置。开机无界面任务不检查更新。
 
-更新前关闭「开机自动联网」，在托盘退出程序，再解压新版。需要保留配置时，可在本机备份并恢复 `config.json`。更新完成后重新启用开机联网并做一次重启验证。
-
-计划任务记录了程序的绝对路径。移动程序前先关闭「开机自动联网」，到新位置运行后再启用。卸载时，关闭「开机自动联网」以移除计划任务和登录启动项，从托盘退出后删除程序目录。
+自启动项记录程序的绝对路径。更新、移动或卸载前，先关闭「开机自动联网」或「登录后自动联网」，从菜单退出程序，确认代理和过滤已恢复。更新或移动时可在本机备份 `config.json`，换到新位置后重新启用自启动，重启或重新登录验证。卸载时，macOS 仅移除应用本身，Windows 和 Linux 删除本程序的解压目录。若不再保留账号，请一并删除相应配置文件。
 
 ## 从源码运行
 
-在 Windows 上使用 Python 3.10 或以上版本，执行 `python -m pip install -r requirements.txt` 后运行 `python app.py`。也可以双击 `启动.bat`。使用 Python 3.11 或以上版本执行 `python -m unittest discover -v` 运行离线测试。安装 PyInstaller 6 后，运行 `python -m PyInstaller IPGW-AutoConnect.spec` 即可生成 Windows 可执行文件。
+三个平台使用 [app_version.py](app_version.py) 中的版本号。建议在目标系统和架构上使用 Python 3.11，在项目根目录执行以下命令。Windows 也可在安装依赖后双击 `启动.bat`。
+
+```sh
+python -m pip install -r requirements.txt
+python app.py
+```
+
+以下命令可运行离线测试，并使用通用的 PyInstaller 配置在当前平台打包。
+
+```sh
+python -m unittest discover -v
+python -m pip install "pyinstaller>=6,<7"
+python -m PyInstaller IPGW-AutoConnect.spec
+```
+
+跨平台验证范围为离线模拟测试和无显示环境下的 Qt 界面启动自检，未验证真实校园网认证、桌面登录自启动或管理员授权下的代理与防火墙切换。
 
 ## 许可与致谢
 
-代码采用 [MIT 许可证](LICENSE)。认证实现参考 [Neboer/ipgw-py-manager](https://github.com/Neboer/ipgw-py-manager)，使用[东北大学校园网认证服务](https://ipgw.neu.edu.cn/)。界面与打包使用 CustomTkinter、pystray、Pillow 和 PyInstaller。
+代码采用 [MIT 许可证](LICENSE)。认证实现参考 [Neboer/ipgw-py-manager](https://github.com/Neboer/ipgw-py-manager)，使用[东北大学校园网认证服务](https://ipgw.neu.edu.cn/)。界面与打包使用 CustomTkinter、pystray、Pillow、PySide6 和 PyInstaller。
 
 供本校师生使用，请遵守学校网络使用规定。校徽和实验室标志按学校对标识素材的规定使用。

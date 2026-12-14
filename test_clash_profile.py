@@ -1,10 +1,11 @@
 """仅用人工数据模拟 Clash Verge 文件，不访问用户配置或控制接口。"""
 
 import os
+import stat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -13,6 +14,9 @@ import clash_profile as cp
 
 class ProfileTests(unittest.TestCase):
     def setUp(self):
+        platform = patch.object(cp.sys, "platform", "win32")
+        platform.start()
+        self.addCleanup(platform.stop)
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         env = patch.dict(os.environ, {"APPDATA": temp.name})
@@ -102,6 +106,48 @@ class ProfileTests(unittest.TestCase):
         self.assertFalse(self.load().pair("alpha6"))
         self.nodes[1]["ip-version"] = "ipv6"
         self.assertTrue(self.load().pair("alpha6"))
+
+    def test_unix_profile_paths_and_socket(self):
+        home = self.path.parents[1]
+        suffix = self.path.relative_to(home)
+        endpoint = "/tmp/verge/verge-mihomo.sock"
+        self.data["external-controller-unix"] = endpoint
+        info = Mock(st_mode=stat.S_IFREG | 0o600, st_size=2048, st_uid=42)
+        sock = Mock(st_mode=stat.S_IFSOCK | 0o770, st_uid=0)
+        for platform, xdg, root in (("darwin", "", home / "Library/Application Support"),
+                                    ("linux", "relative", home / ".local/share"),
+                                    ("linux", str(home / "xdg"), home / "xdg")):
+            self.path = root / suffix
+            self.path.parent.mkdir(parents=True)
+            with patch.object(cp.sys, "platform", platform), \
+                    patch.object(Path, "home", return_value=home), \
+                    patch.dict(os.environ, XDG_DATA_HOME=xdg), \
+                    patch.object(cp.os, "getuid", return_value=42, create=True), \
+                    patch.object(Path, "lstat", return_value=info), \
+                    patch.object(cp.os, "lstat", return_value=sock):
+                self.assertEqual(self.load().pipe, endpoint)
+                with patch.object(info, "st_mode", stat.S_IFREG | 0o666):
+                    self.assertIsNone(self.load())
+                with patch.dict(self.data, {"external-controller-unix": None}):
+                    self.assertIsNone(self.load())
+
+    @patch.object(cp.sys, "platform", "linux")
+    @patch.object(cp.os, "getuid", return_value=42, create=True)
+    def test_unix_endpoint_rejects_nonlocal_or_untrusted(self, uid):
+        path = "/tmp/controller.sock"
+        info = Mock(st_mode=stat.S_IFSOCK | 0o700, st_uid=42)
+        with patch.object(cp.os, "lstat", return_value=info) as check:
+            for value in [None, 42, "http://example.com", "//other/path", "relative",
+                          "/tmp/../bad", "/tmp/\0bad", "/" + "长" * 40]:
+                self.assertFalse(cp.local_socket(value))
+            check.assert_not_called()
+            self.assertTrue(cp.local_socket(path))
+            info.st_uid = 1001
+            self.assertFalse(cp.local_socket(path))
+            info.st_uid = 42
+            for mode in (stat.S_IFLNK, stat.S_IFREG, stat.S_IFIFO):
+                info.st_mode = mode
+                self.assertFalse(cp.local_socket(path))
 
     def test_invalid_or_unavailable_config_is_ignored(self):
         self.assertIsNone(cp.profile(8901))

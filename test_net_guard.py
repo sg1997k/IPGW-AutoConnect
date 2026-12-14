@@ -5,6 +5,10 @@ import os
 import secrets
 import threading
 import unittest
+import sys
+
+if sys.platform != "win32":
+    raise unittest.SkipTest("Windows only")
 from unittest.mock import patch
 
 import net_guard as guard

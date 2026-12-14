@@ -1,4 +1,4 @@
-"""只读识别 Clash Verge 当前配置中的本机控制管道及明确成对的节点。"""
+"""只读识别 Clash Verge 当前配置中的本机控制接口及明确成对的节点。"""
 
 from collections import Counter
 from dataclasses import dataclass, field
@@ -6,6 +6,8 @@ import ipaddress
 import os
 from pathlib import Path
 import re
+import stat
+import sys
 
 import yaml
 
@@ -68,15 +70,33 @@ def _pairs(nodes, members):
     return result
 
 
+def local_socket(path):
+    # 允许用户进程及 Verge 后台服务创建的控制套接字。拒绝抽象地址、链接和其他用户。
+    if (not isinstance(path, str) or not path.startswith("/") or path.startswith("//")
+            or ".." in path.split("/") or any(ord(c) < 32 for c in path)
+            or len(os.fsencode(path)) > (103 if sys.platform == "darwin" else 107)):
+        return False
+    try:
+        info = os.lstat(path)
+        return stat.S_ISSOCK(info.st_mode) and info.st_uid in (0, os.getuid())
+    except OSError:
+        return False
+
+
 def _parse(data, port):
     if not isinstance(data, dict) or str(data.get("mode")).lower() != "rule":
         return None
     if type(data.get("mixed-port")) is not int or data["mixed-port"] != port:
         return None
-    pipe = data.get("external-controller-pipe")
-    if (not isinstance(pipe, str) or len(pipe) > 256
-            or not re.fullmatch(r"\\\\\.\\pipe\\[A-Za-z0-9_{}.-]+", pipe, re.ASCII | re.I)):
-        return None
+    if sys.platform == "win32":
+        pipe = data.get("external-controller-pipe")
+        if (not isinstance(pipe, str) or len(pipe) > 256
+                or not re.fullmatch(r"\\\\\.\\pipe\\[A-Za-z0-9_{}.-]+", pipe, re.ASCII | re.I)):
+            return None
+    else:
+        pipe = data.get("external-controller-unix")
+        if not local_socket(pipe):
+            return None
     rules = data.get("rules")
     groups = data.get("proxy-groups")
     if not isinstance(rules, list) or not isinstance(groups, list):
@@ -103,11 +123,23 @@ def profile(port: int) -> Profile | None:
     """只匹配当前端口。配置不适用、正在重写或读取失败时不接管。"""
     if type(port) is not int or not 1 <= port <= 65535:
         return None
-    appdata = os.environ.get("APPDATA")
-    if not appdata or not Path(appdata).is_absolute():
-        return None
-    path = Path(appdata) / "io.github.clash-verge-rev.clash-verge-rev" / "clash-verge.yaml"
+    if sys.platform == "win32":
+        root = Path(os.environ.get("APPDATA", ""))
+        if not root.is_absolute():
+            return None
+    elif sys.platform == "darwin":
+        root = Path.home() / "Library/Application Support"
+    else:
+        root = Path(os.environ.get("XDG_DATA_HOME", ""))
+        if not root.is_absolute():
+            root = Path.home() / ".local/share"
+    path = root / "io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml"
     try:
+        if sys.platform != "win32":
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid())
+                    or info.st_mode & 0o022 or info.st_size > 16 * 1024 * 1024):
+                return None
         with path.open(encoding="utf-8-sig") as stream:
             return _parse(yaml.safe_load(stream), port)
     except (OSError, yaml.YAMLError, TypeError, ValueError, OverflowError, RecursionError):

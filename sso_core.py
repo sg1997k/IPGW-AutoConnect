@@ -216,7 +216,8 @@ def internet_available():
 def _authentication_slot():
     # GUI 和 SYSTEM 可同时运行。只在实际认证及确认期间占用本机端口。
     with socket.socket() as guard:
-        guard.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            guard.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         try:
             guard.bind(("127.0.0.1", 47323))
         except OSError:

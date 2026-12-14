@@ -3,7 +3,8 @@ import queue
 import unittest
 from unittest.mock import Mock, patch
 
-import app
+import sys
+import desktop_core as app
 import sso_core as core
 
 CFG = {"username": "sample", "password": "test-only", "interval_minutes": 480}
@@ -73,11 +74,13 @@ class TestSessionChecks(unittest.TestCase):
             result, _, submissions = self.check([OFFLINE])
         self.assertEqual((result.state, submissions), ("unknown", 0))
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows desktop")
     def test_gui_neutral_status_clears_previous_offline_text(self):
+        from windows_app import App
         view = Mock()
         view.out = queue.Queue()
         view.out.put(("reachable", "互联网可用，校园网认证状态待确认"))
-        app.App._poll(view)
+        App._poll(view)
         self.assertIn("网络可用", view.lbl_status.configure.call_args.kwargs["text"])
         self.assertIn("待确认", view.lbl_detail.configure.call_args.kwargs["text"])
         view._notify.assert_not_called()

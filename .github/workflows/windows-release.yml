@@ -1,19 +1,33 @@
-name: Windows release
+name: Desktop release
 
-# Publish only with a release note and a matching "release: YYYY-MM-DD" commit on main.
 on:
   push:
     branches: [main]
     paths: ['releases/*.md']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  build:
     if: "startsWith(github.event.head_commit.message, 'release: ')"
-    runs-on: windows-latest
-    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: Windows-x86_64
+          - runner: macos-15
+            target: macOS-arm64
+          - runner: macos-15-intel
+            target: macOS-x86_64
+          - runner: ubuntu-22.04
+            target: Linux-x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: offscreen
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -21,38 +35,66 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.11'
-      - name: Check release notes
-        shell: pwsh
-        run: |
-          $title = git log -1 --format=%s
-          if ($title -notmatch '^release: (\d{4}-\d{2}-\d{2}(?:\.\d+)?)$') { throw 'Invalid release tag' }
-          $tag = $Matches[1]
-          if (!(Test-Path -LiteralPath "releases/$tag.md" -PathType Leaf)) { throw 'Missing release notes' }
-          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - name: Install build dependencies
-        run: python -m pip install -r requirements.txt customtkinter==6.0.0 pystray==0.19.5 Pillow==12.3.0 pyinstaller==6.22.3
+      - name: Install desktop dependencies
+        run: python -m pip install -r requirements.txt Pillow==12.3.0 pyinstaller==6.22.3
       - name: Run offline tests
         run: python -m unittest discover -v
       - name: Validate Windows filter rules inside aborted transactions
+        if: runner.os == 'Windows'
         env:
           IPGW_TEST_WFP_STAGING: '1'
         run: python -m unittest -v test_family_filter.TestWfpStaging
-      - name: Build Windows executable
-        run: python -m PyInstaller --noconfirm IPGW-AutoConnect.spec
-      - name: Package only distributable files
-        shell: pwsh
+      - name: Test isolated GNOME proxy settings and nftables syntax
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
-          $dir = New-Item -ItemType Directory -Path 'dist/IPGW-AutoConnect'
-          $assets = New-Item -ItemType Directory -Path "$dir/assets"
-          Copy-Item -LiteralPath 'assets/logo_neu.png','assets/logo_sapi.png' -Destination $assets
-          Copy-Item -LiteralPath 'dist/IPGW-AutoConnect.exe','LICENSE','README.md','screenshot.png' -Destination $dir
-          Compress-Archive -LiteralPath $dir.FullName -DestinationPath 'dist/IPGW-AutoConnect.zip'
-          Get-FileHash -LiteralPath 'dist/IPGW-AutoConnect.zip','dist/IPGW-AutoConnect.exe' | Format-List
-      - name: Publish the tested build
-        shell: pwsh
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nftables gsettings-desktop-schemas libegl1 libopengl0 libxkbcommon-x11-0 libxcb-cursor0
+          python ci_linux.py
+      - name: Build native package
+        run: python -m PyInstaller --noconfirm IPGW-AutoConnect.spec
+      - name: Verify executable and package release files
+        run: python package_release.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: publish/*
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  release:
+    runs-on: ubuntu-latest
+    needs: build
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: publish
+          merge-multiple: true
+      - name: Publish all systems together
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $version = (Get-Item -LiteralPath 'dist/IPGW-AutoConnect.exe').VersionInfo.ProductVersion
-          if (!$version) { throw 'Missing version resource' }
-          gh release create $env:TAG dist/IPGW-AutoConnect.zip dist/IPGW-AutoConnect.exe --target $env:GITHUB_SHA --title "IPGW-AutoConnect $version" --notes-file "releases/$env:TAG.md" --latest
+          set -euo pipefail
+          title="$(git log -1 --format=%s)"
+          [[ "$title" =~ ^release:\ ([0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?)$ ]]
+          tag="${BASH_REMATCH[1]}"
+          test -f "releases/$tag.md"
+          version="$(python3 -c 'from app_version import VERSION; print(VERSION)')"
+          cd publish
+          for ext in exe zip macOS-arm64.zip macOS-x86_64.zip Linux-x86_64.tar.gz; do
+            case "$ext" in
+              exe|zip) file="IPGW-AutoConnect.$ext" ;;
+              *) file="IPGW-AutoConnect-$ext" ;;
+            esac
+            test -s "$file"
+          done
+          sha256sum IPGW-* > SHA256SUMS.txt
+          cd ..
+          gh release create "$tag" publish/* --target "$GITHUB_SHA" --title "IPGW-AutoConnect $version" --notes-file "releases/$tag.md" --latest

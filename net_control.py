@@ -2,15 +2,21 @@
 import asyncio
 import queue
 import threading
+import sys
 import time
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
 from clash_link import ClashLink, ClashError, recover_selector
-from net_guard import Guard, start_watchdog, TRIAL_SECONDS
 from net_relay import Relay, MODES, LABELS
-from winproxy import ProxyLease, current_upstream
+
+if sys.platform == "win32":
+    from net_guard import Guard, start_watchdog, TRIAL_SECONDS
+    from winproxy import ProxyLease, current_upstream
+else:
+    from unix_guard import Guard, TRIAL_SECONDS
+    from unix_proxy import ProxyLease, current_upstream, start_watchdog
 
 OFF = None
 
@@ -44,7 +50,7 @@ class Network(threading.Thread):
         self.guard_warning = False
 
     async def _call(self, fn, *args, **kwargs):
-        # Windows DNS 偶尔会长时间阻塞默认线程池。控制与撤销命令单独排队。
+        # 系统 DNS 偶尔会长时间阻塞默认线程池。控制与撤销命令单独排队。
         return await asyncio.get_running_loop().run_in_executor(self.worker, partial(fn, *args, **kwargs))
 
     def request(self, command):
@@ -104,7 +110,7 @@ class Network(threading.Thread):
             await self._call(self.lease.acquire, self.port, require_supported=True)
             if self.lease.upstream != upstream:
                 raise RuntimeError("原代理已变化，已撤回切换")
-        if not self.lease.owned():
+        if not await self._call(self.lease.owned):
             raise RuntimeError("系统代理已被其他程序修改")
         self.last_check = time.monotonic()
 
@@ -136,7 +142,7 @@ class Network(threading.Thread):
             raise ValueError("模式无效")
         first = self.mode is OFF
         upstream = await self._start() if first else self.lease.upstream
-        if not first and not self.lease.owned():
+        if not first and not await self._call(self.lease.owned):
             raise RuntimeError("系统代理已由其他程序接管")
         if mode != "smart":
             await self._call(self.guard.apply, mode)
@@ -150,7 +156,7 @@ class Network(threading.Thread):
         self.mode = mode
         self.guard_warning = False
         self.last_check = time.monotonic()
-        if mode != "smart" and (self.deadline <= self.last_check or not self.guard.alive()):
+        if mode != "smart" and (self.deadline <= self.last_check or not await self._call(self.guard.alive)):
             raise RuntimeError("强制模式未生效，已撤回")
         self._report(message or "已切换至" + LABELS[mode])
 
@@ -166,7 +172,7 @@ class Network(threading.Thread):
         try:
             await self._call(self.lease.restore)
         except (OSError, RuntimeError):
-            warnings.append("系统代理恢复失败，请检查 Windows 代理设置")
+            warnings.append("系统代理恢复失败，请检查 系统代理设置")
         try:
             await self._call(self.guard.close)
         except (OSError, RuntimeError):
@@ -186,11 +192,11 @@ class Network(threading.Thread):
         if self.deadline and now >= self.deadline:
             await self._switch("smart", "未确认，已恢复智能选择")
             return
-        if self.mode != "smart" and not self.guard.alive():
-            raise RuntimeError("Windows 过滤进程已退出，强制模式已失效")
+        if self.mode != "smart" and not await self._call(self.guard.alive):
+            raise RuntimeError("网络过滤进程已退出，强制模式已失效")
         if self.watchdog.poll() is not None:
             self.watchdog = start_watchdog(self.port)
-        if not self.lease.owned():
+        if not await self._call(self.lease.owned):
             await self._follow_system(now)
             return
         if self.lease.upstream and not self.clash and now - self.last_check >= 30:
@@ -225,7 +231,7 @@ class Network(threading.Thread):
         if command == "keep":
             if not self.deadline or time.monotonic() >= self.deadline:
                 raise RuntimeError("确认已超时，已撤回")
-            if not self.lease.owned() or not self.guard.alive():
+            if not await self._call(self.lease.owned) or not await self._call(self.guard.alive):
                 raise RuntimeError("代理或过滤已失效，已撤回")
             if self.clash:
                 await self._call(self.clash.check)
@@ -258,7 +264,7 @@ class Network(threading.Thread):
             except Exception as exc:
                 # 已确认的硬限制绝不能因 Clash 重启、超时或代理被改写而放开。
                 if (command == "tick" and self.mode in ("v4", "v6") and not self.deadline
-                        and self.guard.alive()):
+                        and await self._call(self.guard.alive)):
                     if not self.guard_warning:
                         self.guard_warning = True
                         self._report("网络状态异常，整机过滤仍生效")

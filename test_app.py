@@ -1,7 +1,11 @@
 import unittest
+import sys
+
+if sys.platform != "win32":
+    raise unittest.SkipTest("Windows only")
 from unittest.mock import Mock, patch
 
-import app
+import windows_app as app
 import config
 
 

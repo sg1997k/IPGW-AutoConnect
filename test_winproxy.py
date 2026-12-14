@@ -3,6 +3,10 @@
 import ctypes as ct
 from dataclasses import replace
 import unittest
+import sys
+
+if sys.platform != "win32":
+    raise unittest.SkipTest("Windows only")
 from unittest.mock import MagicMock, Mock, patch
 
 import winproxy as wp

@@ -1,12 +1,20 @@
-"""与正在运行的 Clash Verge 串联。只通过本机命名管道操作当前选择组。"""
+"""与正在运行的 Clash Verge 串联。只通过本机命名管道或 Unix 套接字操作当前选择组。"""
+from contextlib import contextmanager
 import hashlib
 import http.client
 import io
 import json
+import os
+from pathlib import Path
+import socket
+import stat
 from urllib.parse import quote, urlencode
-import winreg
 
-from clash_profile import profile
+import config
+from clash_profile import local_socket, profile
+
+if config.IS_WINDOWS:
+    import winreg
 
 _KEY = r"Software\IPGW-AutoConnect"
 _SAVED = "SelectorLeaseV1"
@@ -26,23 +34,41 @@ class _Pipe:
         return io.BufferedReader(self.stream)
 
 
+@contextmanager
+def _send(pipe, request):
+    if config.IS_WINDOWS:
+        with open(pipe, "r+b", buffering=0) as stream:
+            stream.write(request)
+            yield _Pipe(stream)
+    else:
+        if not local_socket(pipe):
+            raise ClashError("本机控制接口不可用")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+            stream.settimeout(5)
+            stream.connect(pipe)
+            stream.sendall(request)
+            yield stream
+
+
 def _api(pipe, path, data=None):
     method = "GET" if data is None else "PUT"
     payload = b"" if data is None else json.dumps(data).encode("utf-8")
     header = (f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
               f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n")
     try:
-        with open(pipe, "r+b", buffering=0) as stream:
-            stream.write(header.encode("ascii") + payload)
-            with http.client.HTTPResponse(_Pipe(stream)) as response:
+        with _send(pipe, header.encode("ascii") + payload) as stream:
+            with http.client.HTTPResponse(stream) as response:
                 response.begin()
                 if response.status == 204:
                     return {}
                 if response.status == 200:
-                    result = json.loads(response.read(512 * 1024))
+                    raw = response.read(512 * 1024 + 1)
+                    if len(raw) > 512 * 1024:
+                        raise ClashError("本机控制接口响应过大")
+                    result = json.loads(raw)
                     if isinstance(result, dict):
                         return result
-    except (OSError, ValueError, http.client.HTTPException):
+    except (OSError, ValueError, RecursionError, http.client.HTTPException):
         pass
     raise ClashError("当前线路未响应，请检查网络设置")
 
@@ -51,7 +77,14 @@ def _hash(name):
     return hashlib.sha256(name.encode("utf-8")).hexdigest()
 
 
+def _lease_path():
+    return Path(config.BASE_DIR) / "selector-lease.json"
+
+
 def _clear():
+    if not config.IS_WINDOWS:
+        _lease_path().unlink(missing_ok=True)
+        return
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _KEY, 0, winreg.KEY_SET_VALUE) as key:
             winreg.DeleteValue(key, _SAVED)
@@ -60,20 +93,35 @@ def _clear():
 
 
 def _remember(port, group, original, selected):
-    # 崩溃恢复只需匹配两个候选。不要在注册表中另存节点名、地址或连接凭据。
+    # 崩溃恢复只需匹配两个候选。不要另存节点名、地址或连接凭据。
     data = json.dumps([port, _hash(group), _hash(original), _hash(selected)])
+    if not config.IS_WINDOWS:
+        config._atomic_write(_lease_path(), data.encode("ascii"))
+        return
     with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _KEY, 0, winreg.KEY_SET_VALUE) as key:
         winreg.SetValueEx(key, _SAVED, 0, winreg.REG_SZ, data)
 
 
+def _read_lease():
+    if config.IS_WINDOWS:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _KEY) as key:
+            return winreg.QueryValueEx(key, _SAVED)[0]
+    path = _lease_path()
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077 or info.st_size > 512):
+        raise ClashError("无法验证线路恢复记录")
+    with path.open("rb") as stream:
+        return stream.read(513)
+
+
 def recover_selector():
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _KEY) as key:
-            data = winreg.QueryValueEx(key, _SAVED)[0]
+        port, group, old, expected = json.loads(_read_lease())
+        if type(port) is not int or not all(isinstance(v, str) for v in (group, old, expected)):
+            raise ValueError
     except FileNotFoundError:
         return
-    try:
-        port, group, old, expected = json.loads(data)
     except (TypeError, ValueError):
         _clear()
         return
@@ -81,10 +129,14 @@ def recover_selector():
     if not cfg or _hash(cfg.group) != group:
         return
     path = "/proxies/" + quote(cfg.group, safe="")
-    now = _api(cfg.pipe, path).get("now")
+    state = _api(cfg.pipe, path)
+    now = state.get("now")
+    if (state.get("type") != "Selector" or not isinstance(now, str)
+            or not isinstance(state.get("all"), list)):
+        raise ClashError("线路已变更，请检查原设置")
     if now and _hash(now) == expected:
         for candidate in cfg.pair(now).values():
-            if _hash(candidate) == old:
+            if _hash(candidate) == old and candidate in state.get("all", []):
                 _api(cfg.pipe, path, {"name": candidate})
                 if _api(cfg.pipe, path).get("now") != candidate:
                     raise ClashError("未能恢复原线路")
@@ -107,7 +159,8 @@ class ClashLink:
     def current(self):
         group = _api(self.cfg.pipe, self.path)
         name = group.get("now")
-        if group.get("type") != "Selector" or not name or name not in group.get("all", []):
+        if (group.get("type") != "Selector" or not isinstance(name, str) or not name
+                or not isinstance(group.get("all"), list) or name not in group["all"]):
             raise ClashError("线路已变更，请重新启用")
         return name
 

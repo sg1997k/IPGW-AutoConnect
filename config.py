@@ -1,20 +1,38 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""配置读写 + 开机自启动(注册表 Run 键, 无需管理员权限)。"""
+"""配置、版本检查记录与当前平台的自启动设置。"""
 
-import os
-import sys
 import json
+import os
+from pathlib import Path
+import plistlib
+import sys
 import tempfile
 import threading
-import winreg
 
-if getattr(sys, "frozen", False):
-    # 打包成 exe 后, 配置必须放在 exe 同目录, 不能放临时解压目录
-    BASE_DIR = os.path.dirname(sys.executable)
-else:
-    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+IS_WINDOWS = sys.platform == "win32"
+if IS_WINDOWS:
+    import winreg
+
+
+def _xdg_home() -> Path:
+    root = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+    return root if root.is_absolute() else Path.home() / ".config"
+
+
+def _base_dir() -> Path:
+    if IS_WINDOWS:
+        # Windows 的 SYSTEM 计划任务与桌面程序共用同一份配置。
+        return Path(sys.executable if getattr(sys, "frozen", False) else __file__).absolute().parent
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support/IPGW-AutoConnect"
+    return _xdg_home() / "ipgw-autoconnect"
+
+
+BASE_DIR = str(_base_dir())
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+UPDATE_KEY = r"Software\IPGW-AutoConnect"
+UPDATE_PATH = os.path.join(BASE_DIR, "update.json")
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "IPGW-AutoConnect"
@@ -63,24 +81,93 @@ def load() -> dict:
 def save(cfg: dict) -> None:
     if not isinstance(cfg, dict):
         raise TypeError("Expected a configuration dictionary")
-    # 临时文件继承同目录权限, 让开机任务 SYSTEM 也能读取。
-    # Windows 上必须先关闭句柄再替换。写入或替换失败时保留旧文件并通知调用者。
-    f = tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=os.path.dirname(CONFIG_PATH),
-        prefix=".config-", suffix=".tmp", delete=False,
-    )
+    _write_json(CONFIG_PATH, _normalize(cfg))
+
+
+def _write_json(path, data):
+    _atomic_write(Path(path), json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def _atomic_write(path: Path, data: bytes):
+    # 仅在写入时创建目录。NamedTemporaryFile 在 Unix 上以 0600 创建文件。
+    if not IS_WINDOWS:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    f = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.stem}-",
+                                    suffix=".tmp", delete=False)
     try:
         with f:
-            json.dump(_normalize(cfg), f, ensure_ascii=False, indent=2)
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(f.name, CONFIG_PATH)
+        os.replace(f.name, path)
     except BaseException:
         try:
             os.unlink(f.name)
         except OSError:
             pass
         raise
+
+
+def _update_state() -> dict:
+    try:
+        with open(UPDATE_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def update_value(name):
+    if not IS_WINDOWS:
+        return _update_state().get(name)
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, UPDATE_KEY) as key:
+            return winreg.QueryValueEx(key, name)[0]
+    except OSError:
+        return None
+
+
+def remember_update(name, value):
+    try:
+        if not IS_WINDOWS:
+            data = _update_state()
+            data[name] = value
+            _write_json(UPDATE_PATH, data)
+            return
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, UPDATE_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            kind = winreg.REG_QWORD if isinstance(value, int) else winreg.REG_SZ
+            winreg.SetValueEx(key, name, 0, kind, value)
+    except (OSError, ValueError, RecursionError):
+        pass  # 记录失败不影响检查。
+
+
+_AGENT_LABEL = "org.ipgw.autoconnect"
+
+
+def _startup_path() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library/LaunchAgents" / (_AGENT_LABEL + ".plist")
+    return _xdg_home() / "autostart/ipgw-autoconnect.desktop"
+
+
+def _desktop_arg(arg: str) -> str:
+    # Exec 先解析桌面文件转义，再解析双引号内的转义。%% 表示字面百分号。
+    if any(c in arg for c in "\r\n\0"):
+        raise ValueError("启动路径中包含换行符或空字符")
+    escaped = "".join(("\\" if c in '\\"$`' else "") + c for c in arg)
+    return '"' + escaped.replace("\\", "\\\\").replace("%", "%%") + '"'
+
+
+def _startup_data() -> bytes:
+    args = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        args.append(str(Path(__file__).absolute().with_name("app.py")))
+    args.append("--minimized")
+    if sys.platform == "darwin":
+        return plistlib.dumps({"Label": _AGENT_LABEL, "ProgramArguments": args, "RunAtLoad": True})
+    command = " ".join(map(_desktop_arg, args))
+    return ("[Desktop Entry]\nType=Application\nName=IPGW-AutoConnect\n"
+            f"Exec={command}\nTerminal=false\n").encode("utf-8")
 
 
 # ------------------------------------------------------------------ 开机自启
@@ -96,6 +183,8 @@ def _launcher_command() -> str:
 
 
 def autostart_enabled() -> bool:
+    if not IS_WINDOWS:
+        return task_exists()
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
             winreg.QueryValueEx(k, RUN_NAME)
@@ -105,6 +194,8 @@ def autostart_enabled() -> bool:
 
 
 def autostart_enable() -> bool:
+    if not IS_WINDOWS:
+        return task_install()[0]
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY,
                             0, winreg.KEY_SET_VALUE) as k:
@@ -115,6 +206,8 @@ def autostart_enable() -> bool:
 
 
 def autostart_disable() -> bool:
+    if not IS_WINDOWS:
+        return task_remove()[0]
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY,
                             0, winreg.KEY_SET_VALUE) as k:
@@ -162,9 +255,9 @@ def _task_command() -> str:
 
 
 def task_exists() -> bool:
-    """判断开机任务是否已创建。
+    """判断自启动项是否已创建。
 
-    这里踩过两次坑, 最终改用文件系统判断:
+    Windows 上踩过两次坑, 最终改用文件系统判断:
     · `schtasks /query` 和 `Get-ScheduledTask` 在普通权限下读不到 SYSTEM 任务的
       ACL, 会返回"拒绝访问"/空结果, 于是被误判成"任务不存在", 界面开关莫名其妙弹回去。
     · 但任务文件本身是实体存在的。os.stat 能区分:
@@ -172,6 +265,8 @@ def task_exists() -> bool:
         文件不存在(FileNotFoundError) -> 任务确实没有
     这比调计划任务模块快得多(毫秒级), 也不会拖慢启动。
     """
+    if not IS_WINDOWS:
+        return _startup_path().is_file()
     root = os.environ.get("SystemRoot", r"C:\Windows")
     path = os.path.join(root, "System32", "Tasks", TASK_NAME)
     try:
@@ -190,13 +285,19 @@ def task_exists() -> bool:
 
 
 def task_install() -> tuple:
-    """创建开机自动联网任务(SYSTEM 身份, 无需登录)。返回 (成功?, 说明)。
+    """创建登录启动项或 Windows 开机任务(SYSTEM 身份, 无需登录)。返回 (成功?, 说明)。
 
     改用计划任务模块而不是 schtasks, 因为 schtasks 的默认值有几个坑:
     · 电池供电时默认不启动(笔记本拔了电源就白搭)
     · 运行超过 3 天自动结束
     这里逐个显式打开。
     """
+    if not IS_WINDOWS:
+        try:
+            _atomic_write(_startup_path(), _startup_data())
+            return True, "ok"
+        except (OSError, ValueError) as exc:
+            return False, str(exc)
     if getattr(sys, "frozen", False):
         exe, wd, arg = sys.executable, os.path.dirname(sys.executable), "--headless"
     else:
@@ -234,17 +335,27 @@ def task_install() -> tuple:
 
 
 def task_remove() -> tuple:
+    if not IS_WINDOWS:
+        try:
+            _startup_path().unlink(missing_ok=True)
+            return True, "ok"
+        except OSError as exc:
+            return False, str(exc)
     # 直接检查 schtasks 的退出码, 避免 PowerShell 忽略注销错误后仍输出成功。
     code, out = _run(["schtasks", "/delete", "/tn", TASK_NAME, "/f"])
     return code == 0, out
 
 
 def task_run_now() -> tuple:
+    if not IS_WINDOWS:
+        return False, "自启动设置将在下次登录桌面时生效"
     code, out = _run(["schtasks", "/run", "/tn", TASK_NAME])
     return code == 0, out
 
 
 def is_admin() -> bool:
+    if not IS_WINDOWS:
+        return False
     try:
         import ctypes
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
@@ -254,6 +365,8 @@ def is_admin() -> bool:
 
 def relaunch_as_admin(extra_arg: str) -> bool:
     """以管理员身份重新启动自己, 用于创建计划任务。"""
+    if not IS_WINDOWS:
+        return False
     try:
         import ctypes
         if getattr(sys, "frozen", False):

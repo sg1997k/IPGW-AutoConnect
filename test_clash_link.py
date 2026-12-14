@@ -1,6 +1,10 @@
 """所有配置、控制管道和注册表均由内存中的模拟对象代替。"""
 
 import hashlib
+import io
+import os
+import stat
+from tempfile import TemporaryDirectory
 import json
 import unittest
 from contextlib import ExitStack
@@ -21,7 +25,8 @@ class TestClashLink(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.api = stack.enter_context(patch.object(cl, "_api", side_effect=self.request))
-        self.reg = stack.enter_context(patch.object(cl, "winreg"))
+        stack.enter_context(patch.object(cl.config, "IS_WINDOWS", True))
+        self.reg = stack.enter_context(patch.object(cl, "winreg", create=True))
         cfg = Mock(group=GROUP, pipe=PIPE)
         cfg.pair.side_effect = lambda name: {"v6": V6, "v4": V4} if name in (V6, V4) else {}
         self.profile = stack.enter_context(patch.object(cl, "profile", return_value=cfg))
@@ -185,6 +190,33 @@ class TestClashLink(unittest.TestCase):
         self.assertEqual(self.writes, [V6])
         self.assertIsNone(self.saved)
 
+    @patch.object(cl.config, "IS_WINDOWS", False)
+    def _unix_lease(self, directory):
+        with patch.object(cl.config, "BASE_DIR", directory):
+            link = cl.ClashLink(PORT)
+            link.apply("v6")
+            path = cl._lease_path()
+            self.assertNotIn("PRIVATE", path.read_text("ascii"))
+            if os.name == "posix":
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            link.restore()
+            self.assertFalse(path.exists())
+            for manual in (False, True):
+                cl.ClashLink(PORT).apply("v6")
+                if manual:
+                    self.now = MANUAL
+                info = Mock(st_mode=stat.S_IFREG | 0o600, st_uid=42, st_size=214)
+                with patch.object(cl.Path, "lstat", return_value=info), \
+                        patch.object(cl.os, "getuid", return_value=42, create=True):
+                    cl.recover_selector()
+                self.assertEqual(self.now, MANUAL if manual else V4)
+                self.assertFalse(path.exists())
+
+    def test_unix_lease(self):
+        with TemporaryDirectory() as directory:
+            self._unix_lease(directory)
+        self.assertFalse(self.reg.mock_calls)
+
     def test_unpaired_node_and_missing_profile_do_not_leak(self):
         self.now = MANUAL
         for cfg in (self.profile.return_value, None):
@@ -194,6 +226,34 @@ class TestClashLink(unittest.TestCase):
             self.assertNotIn("PRIVATE", str(err.exception))
         self.assertFalse(self.writes)
         self.assertFalse(self.reg.mock_calls)
+
+
+@patch.object(cl.config, "IS_WINDOWS", False)
+@patch.object(cl.socket, "AF_UNIX", 1, create=True)
+class TestSocket(unittest.TestCase):
+    @patch.object(cl, "local_socket", return_value=True)
+    @patch.object(cl.socket, "socket")
+    def test_local_http(self, factory, local):
+        path = "/tmp/verge/verge-mihomo.sock"
+        stream = factory.return_value.__enter__.return_value
+        stream.makefile.return_value = io.BytesIO(b'HTTP/1.1 200 OK\r\n\r\n{"now":"v6"}')
+        self.assertEqual(cl._api(path, "/proxies/group"), {"now": "v6"})
+        factory.assert_called_once_with(cl.socket.AF_UNIX, cl.socket.SOCK_STREAM)
+        stream.settimeout.assert_called_once_with(5)
+        stream.connect.assert_called_once_with(path)
+        stream.makefile.return_value = io.BytesIO(b'HTTP/1.1 204 No Content\r\n\r\n')
+        self.assertEqual(cl._api(path, "/proxies/group", {"name": "v4"}), {})
+        self.assertTrue(stream.sendall.call_args.args[0].startswith(b'PUT /proxies/group '))
+        stream.connect.side_effect = TimeoutError
+        with self.assertRaises(cl.ClashError):
+            cl._api(path, "/proxies/group")
+
+    @patch.object(cl, "local_socket", return_value=False)
+    @patch.object(cl.socket, "socket")
+    def test_untrusted_path(self, factory, local):
+        with self.assertRaises(cl.ClashError):
+            cl._api(PIPE, "/proxies/group")
+        factory.assert_not_called()
 
 
 if __name__ == "__main__":
