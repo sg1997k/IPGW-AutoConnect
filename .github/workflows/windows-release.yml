@@ -37,6 +37,13 @@ jobs:
           python-version: '3.11'
       - name: Install desktop dependencies
         run: python -m pip install -r requirements.txt Pillow==12.3.0 pyinstaller==6.22.3
+      - name: Test isolated GNOME proxy settings and nftables syntax
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nftables gsettings-desktop-schemas libegl1 libgl1 libopengl0 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 libxcb-render-util0 libxcb-randr0 libxcb-image0 libdbus-1-3
+          python ci_linux.py
       - name: Run offline tests
         run: python -m unittest discover -v
       - name: Validate Windows filter rules inside aborted transactions
@@ -44,13 +51,6 @@ jobs:
         env:
           IPGW_TEST_WFP_STAGING: '1'
         run: python -m unittest -v test_family_filter.TestWfpStaging
-      - name: Test isolated GNOME proxy settings and nftables syntax
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends nftables gsettings-desktop-schemas libegl1 libopengl0 libxkbcommon-x11-0 libxcb-cursor0
-          python ci_linux.py
       - name: Build native package
         run: python -m PyInstaller --noconfirm IPGW-AutoConnect.spec
       - name: Verify executable and package release files

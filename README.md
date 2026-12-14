@@ -11,7 +11,7 @@
 | macOS · Intel | [IPGW-AutoConnect-macOS-x86_64.zip](https://github.com/sg1997k/IPGW-AutoConnect/releases/latest/download/IPGW-AutoConnect-macOS-x86_64.zip) | 同上。 |
 | Linux · x86_64 | [IPGW-AutoConnect-Linux-x86_64.tar.gz](https://github.com/sg1997k/IPGW-AutoConnect/releases/latest/download/IPGW-AutoConnect-Linux-x86_64.tar.gz) | 完整解压，运行 `IPGW-AutoConnect/IPGW-AutoConnect`，保留可执行文件旁的 `_internal/`。 |
 
-macOS 版未经 Apple Developer ID 签名或公证，系统可能阻止打开。请核实下载来源，勿关闭系统安全机制。Linux 版在 Ubuntu 22.04 上构建，需图形桌面环境，其他发行版的兼容性未经验证。
+macOS 版未经 Apple Developer ID 签名或公证，系统可能阻止打开。请核实下载来源，勿关闭系统安全机制。Linux 版在 Ubuntu 22.04 上构建，需要图形桌面、EGL、XCB 运行库及中文字体。Ubuntu 上若缺少图形库，可以使用 `sudo apt install libegl1 libgl1 libopengl0 libxkbcommon-x11-0 libxcb-cursor0 fonts-noto-cjk` 补齐。其他发行版的兼容性未经验证。
 
 1. 将程序放到固定位置，用普通用户身份运行。输入东北大学统一身份认证账号（学号或工号）和密码，点击「保存设置」。
 2. 点击「立即重连」，确认界面显示「已认证在线」。
