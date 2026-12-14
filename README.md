@@ -4,33 +4,41 @@ IPGW-AutoConnect 是东北大学校园网的 Windows 自动登录工具，主要
 
 [下载已发布的 Windows 版](https://github.com/sg1997k/IPGW-AutoConnect/releases/latest/download/IPGW-AutoConnect.zip) · [版本记录](https://github.com/sg1997k/IPGW-AutoConnect/releases)
 
-<img src="screenshot.png" width="360" alt="校园网设置示例"> <img src="download.png" width="360" alt="IPv6 下载线路检测示例">
+<img src="screenshot.png" width="370" alt="校园网和三档网络模式">
 
-## IPv6 下载（1.2 起）
+## 网络模式
 
-按东北大学信网办[《信息化与网络服务指南》常见问题第 5 条](https://xwb.neu.edu.cn/2019/0909/c10010a262842/page.htm)，校园网有线和无线访问校内及 IPv6 资源不计流量。**只有本工具下载页和 `v6get.py` 发起的文件请求会限定 IPv6**。浏览器、网盘、Steam、包管理器及其他程序仍按各自的网络设置工作。
+托盘程序启动后默认使用「智能选择」。在主窗口的三段按钮或托盘右键菜单中切换模式。要解除强制限制，选回「智能选择」即可。关闭窗口会缩到托盘，从托盘退出才会停止转发并尝试恢复原系统代理和本工具切换过的节点。
 
-1. 从托盘右键菜单或窗口顶部打开「IPv6 下载」，也可在窗口中按 `Ctrl+D`。只想体验时，点「填入示例」，得到清华镜像站的 Ubuntu 校验清单链接。
-2. 粘贴 HTTPS **文件直链**。点「检测线路」，程序会向实际下载地址请求首字节，显示最终域名、对端 IPv6、大小和可用的续传能力。检测与正式下载是两次请求，一次性链接请直接下载。
-3. 有发布方提供的 SHA-256 时可填入校验值，再点「另存并下载」。程序不会覆盖同名文件，不会自动运行下载内容。关闭窗口后下载可在托盘继续。
-4. 支持字节范围且提供强 ETag 的文件可以暂停、继续。重新启动程序后，粘贴相同直链并选择原保存路径即可尝试续传。保留同目录的 `.ipgw.part` 和 `.ipgw.json`。如果链接过期或文件变化，请选择新文件名重下。
+| 模式 | 行为 |
+| --- | --- |
+| 强制 IPv6 | 在整台电脑上阻止非回环 IPv4 流量。没有可用的 IPv6 线路时可能断网。 |
+| 智能选择 | 直连时按目标站点优先尝试 IPv6，失败后再试 IPv4。串联时仅对支持配对的节点自动选线。 |
+| 强制 IPv4 | 在整台电脑上阻止非回环 IPv6 流量。没有可用的 IPv4 线路时可能断网。 |
 
-每次连接、跳转和续传都重新检查公网 IPv6 地址并验证 HTTPS 证书。无可用 IPv6、遇到 HTTP 降级或返回登录网页时会停止。程序不读取浏览器 Cookie，不把校园网账号交给下载站，也不改系统代理、路由或 DNS。带签名的私有直链请勿分享。
+**远程操作注意**　强制模式需要管理员授权，通过 Windows [动态 WFP 过滤会话](https://learn.microsoft.com/en-us/windows/win32/fwp/object-management)限制整机流量，可能中断远控、局域网、DNS 和校园网认证，也会影响 UDP 和忽略系统代理的程序。请在倒计时内点击「保留」，否则自动回到「智能选择」。确认后，即使上游代理不可用，限制仍然有效。退出程序或过滤辅助进程终止时解除限制。开机联网任务不启用强制模式。
 
-部分公开的 Ubuntu、Debian、Anaconda 和 Miniconda 链接会提供「改用清华镜像」按钮，点击后才替换为[清华大学开源软件镜像站](https://mirrors.tuna.tsinghua.edu.cn/)的对应路径。镜像可能存在同步延迟，建议核对上游校验值。其他只有 IPv4 的站点请寻找发布方提供的 IPv6 镜像。
+### 系统代理和 VPN
 
-**如何核对计费**　下载前后可以点「刷新余量」。括号里的变化是本次与上次读取的账户余量之差。统计可能延迟，也会受其他联网设备和后台程序影响。系统级 VPN、隧道或网关地址转换仍可能改变实际出口。请以学校[上网费用查询](https://ipgw.neu.edu.cn/)为准。
+- **打开本机代理**　Windows 系统代理指向本机 HTTP 或混合端口时，本工具自动把请求转给该代理，沿用其分流规则。即使没有配对节点也能串联。上游连接失败时不会绕过代理直连。
+- **关闭系统代理**　本工具自动改为直连目标站点。开关系统代理都无需重启。使用虚拟网卡的 VPN 仍按 Windows 路由转发，直连也可能经过 VPN。本工具无法指定所有 VPN 隧道的外层地址族。
+- **PAC、远端代理等不支持的配置**　本工具不接管，也不会擅自改为直连。
 
-### 命令行
+智能模式只转发使用 Windows 系统 HTTP / HTTPS 代理的请求。切换上游节点时，共用该节点组的其他应用也可能受影响。切换模式会断开本工具转发的旧连接，下载中断后需由原应用重试或续传。本工具不解密 HTTPS，也不会重放已发出的请求。托盘图标悬停显示本工具转发的接收量，不能用它推算账单。
 
-Windows 版运行 `IPGW-AutoConnect.exe --download` 可直接打开下载页。使用源码时，以下命令只需 Python 3.10 以上的标准库，不依赖托盘程序或校园网账号。
+直连且强制 IPv6 时，若本机无法解析公网域名，内置代理可通过 IPv6 向[阿里公共 DNS](https://www.alidns.com/)加密查询 AAAA 记录，不修改网卡的 DNS。
 
-```powershell
-python v6get.py --probe "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-releases/24.04/SHA256SUMS"
-python v6get.py "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-releases/24.04/SHA256SUMS" -o SHA256SUMS
-```
+### 自动切换上游节点的条件
 
-加 `--sha256` 和 64 位十六进制摘要即可自动校验。命令行可能保留历史记录，私密链接建议使用下载页。
+以 Clash Verge 为例，自动切换的是**本机到代理服务器**的线路。即使这段使用 IPv6，代理服务器仍可访问只有 IPv4 的网站。
+
+- 需能访问 [Mihomo 控制管道](https://wiki.metacubex.one/en/api/)，使用规则模式，`MATCH` 指向手动选择组。建议关闭 TUN 和系统代理守护，避免路由干扰或多个程序争用系统代理。
+- 当前节点需有同协议的另一条线路，名称仅末尾的 `4` 和 `6` 不同，如 `VPS-v4`、`VPS-v6`。服务器地址族必须相符。域名节点需明确指定 `ip-version: ipv4` 或 `ipv6`。
+- 配对成功后，强制模式选择对应节点。智能模式通过候选节点访问 Google 或华为的 HTTPS 204 检测地址，优先测试 IPv6，失败才测试 IPv4。两条线路都不可用时保留当前节点，定期复查，IPv6 恢复后切回。
+
+程序只读本地生效配置，通过本机接口切换节点，不改订阅文件。系统代理快照临时存放于当前用户的注册表 `HKCU\Software\IPGW-AutoConnect`。恢复时若发现用户已另行修改代理或切换节点，就不覆盖新设置。
+
+[东北大学信网办指南第 5 条](https://xwb.neu.edu.cn/2019/0909/c10010a262842/page.htm)说明，校园网访问 IPv6 资源不计流量。智能模式可能使用计费的 IPv4，最终请以学校网关统计为准。使用网络服务时请遵守校园网规定。
 
 ## 首次使用
 
@@ -65,13 +73,17 @@ python v6get.py "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-releases/24.04/SHA2
 
 ## 更新、迁移与卸载
 
+托盘右键选择「检查更新」可立即查询 GitHub 上的最新正式版。有新版时，确认后会在浏览器打开本项目对应的发布页，供你查看说明和下载。程序不会自行安装或覆盖文件。
+
+托盘启动约 30 秒后会检查是否已到自动检查时间。每 24 小时最多自动查询一次，遇到新版本仅提醒一次。检查只请求公开的版本信息，不上传校园网账号或配置。开机无界面任务不检查更新。
+
 更新前关闭「开机自动联网」，在托盘退出程序，再解压新版。需要保留配置时，可在本机备份并恢复 `config.json`。更新完成后重新启用开机联网并做一次重启验证。
 
 计划任务记录了程序的绝对路径。移动程序前先关闭「开机自动联网」，到新位置运行后再启用。卸载时，关闭「开机自动联网」以移除计划任务和登录启动项，从托盘退出后删除程序目录。
 
 ## 从源码运行
 
-在 Windows 上使用 Python 3.10 或以上版本，执行 `python -m pip install -r requirements.txt` 后运行 `python app.py`。也可以双击 `启动.bat`。使用 `python -m unittest discover -v` 运行离线测试。安装 PyInstaller 6 后，运行 `python -m PyInstaller IPGW-AutoConnect.spec` 即可生成 Windows 可执行文件。
+在 Windows 上使用 Python 3.10 或以上版本，执行 `python -m pip install -r requirements.txt` 后运行 `python app.py`。也可以双击 `启动.bat`。使用 Python 3.11 或以上版本执行 `python -m unittest discover -v` 运行离线测试。安装 PyInstaller 6 后，运行 `python -m PyInstaller IPGW-AutoConnect.spec` 即可生成 Windows 可执行文件。
 
 ## 许可与致谢
 

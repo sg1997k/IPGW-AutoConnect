@@ -37,7 +37,6 @@ class TestSettings(unittest.TestCase):
 
     def test_invalid_gateway_fields_keep_ui_alive(self):
         app.App._status(self.view, True, {"remain_bytes": "NaN", "add_time": "invalid"})
-        self.view.downloads.set_balance.assert_called_once_with(None)
         self.view.lbl_detail.configure.assert_called_once()
 
     @patch.object(app.core, "logout", return_value={"error": "request_failed"})
@@ -45,12 +44,74 @@ class TestSettings(unittest.TestCase):
         app.App._logout_worker(self.view)
         self.assertEqual(self.view.out.put.call_args.args[0][0], "log")
 
-    def test_quitting_prompts_when_downloading(self):
-        self.view.downloads.busy = True
-        self.view._confirm.return_value = False
-        self.assertFalse(app.App.quit(self.view))
-        self.view.monitor.stop.assert_not_called()
-        self.view.downloads.stop.set.assert_not_called()
+    def test_quitting_restores_network_before_destroy(self):
+        self.view.closing = False
+        app.App.quit(self.view)
+        self.view.monitor.stop.assert_called_once()
+        self.view.net.request.assert_called_once_with("quit")
+        self.view.root.destroy.assert_not_called()
+
+
+@patch.object(app, "_remember_update")
+@patch.object(app, "messagebox")
+class TestUpdateUI(unittest.TestCase):
+    def setUp(self):
+        self.view = Mock(closing=False, checking_update=False, manual_update=False,
+                         last_update=None, notified_version=None)
+        self.new = app.update_check.Release("9.0.0", "https://github.com/sg1997k/IPGW-AutoConnect/releases/tag/v9.0.0")
+
+    def test_automatic_check_rate_limit_survives_restart(self, box, remember):
+        with patch.object(app.time, "time", return_value=100000):
+            self.view.last_update = 99999
+            app.App._auto_update(self.view)
+            self.view._check_update.assert_not_called()
+            self.view.last_update = 100000 - app.UPDATE_PERIOD
+            app.App._auto_update(self.view)
+            self.view._check_update.assert_called_once_with(manual=False)
+
+    def test_auto_silent_except_once_per_new_version(self, box, remember):
+        app.App._update_result(self.view, "暂时不可用")
+        app.App._update_result(self.view, app.update_check.Release(app.APP_VER, ""))
+        self.view._notify.assert_not_called()
+        app.App._update_result(self.view, self.new)
+        app.App._update_result(self.view, self.new)
+        self.view._notify.assert_called_once()
+        remember.assert_called_once_with("NotifiedVersion", self.new.version)
+        self.assertEqual(box.mock_calls, [])
+
+    def test_manual_results_and_browser_only_on_confirmation(self, box, remember):
+        with patch.object(app.os, "startfile") as browser:
+            self.view.manual_update = True
+            app.App._update_result(self.view, "暂时不可用")
+            box.showwarning.assert_called_once()
+            self.view.manual_update = True
+            app.App._update_result(self.view, app.update_check.Release(app.APP_VER, ""))
+            box.showinfo.assert_called_once()
+            self.view.manual_update = True
+            box.askyesno.return_value = False
+            app.App._update_result(self.view, self.new)
+            browser.assert_not_called()
+            self.view.manual_update = True
+            box.askyesno.return_value = True
+            app.App._update_result(self.view, self.new)
+            browser.assert_called_once_with(self.new.url)
+
+    def test_manual_and_auto_share_one_request(self, box, remember):
+        with patch.object(app.threading, "Thread") as thread:
+            app.App._check_update(self.view, manual=False)
+            app.App._check_update(self.view)
+            thread.return_value.start.assert_called_once()
+            self.assertTrue(self.view.manual_update)
+            with patch.object(app.update_check, "fetch_latest", return_value=self.new):
+                thread.call_args.kwargs["target"]()
+            self.view.out.put.assert_called_once_with(("update_result", self.new))
+
+    def test_quit_suppresses_late_results(self, box, remember):
+        self.view.closing = True
+        self.view.manual_update = True
+        app.App._update_result(self.view, self.new)
+        self.assertEqual(box.mock_calls, [])
+        remember.assert_not_called()
 
 
 if __name__ == "__main__":

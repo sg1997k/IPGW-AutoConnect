@@ -19,27 +19,51 @@ IPGW-AutoConnect
 """
 
 import math
+import time
 import os
 import sys
 import queue
 import socket
 import threading
 import traceback
+import winreg
+from tkinter import messagebox
 from datetime import datetime
 
 import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageTk
 import pystray
 
-from download_ui import DownloadPane, size
+from net_control import Network, State
+from net_relay import LABELS, MODES
 import config as cfgmod
 import sso_core as core
+import update_check
 
 APP_NAME = "IPGW-AutoConnect"
 APP_TITLE = "IPGW-AutoConnect"
 APP_SUB = "Northeastern University · Campus Network"
-APP_VER = "1.2"
+APP_VER = "1.3.0"
 SINGLE_PORT = 47321
+UPDATE_KEY = r"Software\IPGW-AutoConnect"
+UPDATE_PERIOD = 24 * 3600
+
+
+def _update_value(name):
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, UPDATE_KEY) as key:
+            return winreg.QueryValueEx(key, name)[0]
+    except OSError:
+        return None
+
+
+def _remember_update(name, value):
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, UPDATE_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            kind = winreg.REG_QWORD if isinstance(value, int) else winreg.REG_SZ
+            winreg.SetValueEx(key, name, 0, kind, value)
+    except OSError:
+        pass  # 注册表只用于避免重复提醒，写入失败不影响检查。
 
 # ---------------------------------------------------------------- 东大配色
 PRIMARY = "#00539C"        # 校识色 C100 M70
@@ -238,10 +262,21 @@ class App:
         self.icon = None
         self._img_brand = None
         self.minimized = minimized
+        self.net = Network(self.out)
+        self.net_state = State("smart")
+        self.net_busy = False
+        self.closing = False
+        self.checking_update = False
+        self.manual_update = False
+        self.last_update = _update_value("LastUpdateCheck")
+        self.notified_version = _update_value("NotifiedVersion")
 
         self._build_window()
         self._build_tray()
+        self.net.request("smart")
+        self.net.start()
         self.monitor.start()
+        self.root.after(30000, self._auto_update)
         self._poll()
 
         if not self.cfg.get("username"):
@@ -256,7 +291,7 @@ class App:
         if self.minimized and self.cfg.get("username"):
             self.root.withdraw()
         self.root.title(f"{APP_TITLE} {APP_VER}")
-        self.root.geometry("440x600")
+        self.root.geometry("440x584")
         self.root.minsize(408, 550)
         self.root.resizable(True, True)
         self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
@@ -286,11 +321,6 @@ class App:
         self._build_header()
         self._build_body()
         self._build_footer()
-        self.downloads = DownloadPane(self.root, self._notify)
-        self.downloads.grid(row=1, column=0, rowspan=2, sticky="nsew", padx=16, pady=14)
-        self.downloads.grid_remove()
-        self.root.bind("<Control-d>", lambda _: self._page("IPv6 下载"))
-        self.root.bind("<Escape>", lambda _: self._page("校园网"))
 
     # ------------------------------------------------------------ 顶栏
     def _build_header(self):
@@ -312,14 +342,9 @@ class App:
             ctk.CTkLabel(hd, image=self._img_lab, text="").grid(
                 row=0, column=1, sticky="w", pady=14)
 
-        self.tabs = ctk.CTkSegmentedButton(
-            hd, values=["校园网", "IPv6 下载"], command=self._page, height=34,
-            font=ctk.CTkFont(family=FONT, size=13, weight="bold"),
-            fg_color=PRIMARY_DK, selected_color="#2874B9", selected_hover_color="#2874B9",
-            unselected_color=PRIMARY_DK, unselected_hover_color="#164F82",
-            text_color="white", corner_radius=8, border_width=3)
-        self.tabs.grid(row=0, column=2, sticky="ew", padx=(15, 6))
-        self.tabs.set("校园网")
+        ctk.CTkLabel(hd, text="校园网", text_color="white",
+                     font=ctk.CTkFont(family=FONT, size=17, weight="bold")).grid(
+                         row=0, column=2, sticky="w", padx=(12, 0))
 
         # 状态
         self.badge = ctk.CTkLabel(hd, text=" 就绪 ", text_color="#FFFFFF",
@@ -327,54 +352,100 @@ class App:
                                   font=ctk.CTkFont(family=FONT, size=11, weight="bold"))
         self.badge.grid(row=0, column=3, sticky="e", padx=(6, 16))
 
-    def _page(self, page):
-        self.tabs.set(page)
-        if page == "IPv6 下载":
-            if self.ent_pass.cget("show") != "●":
-                self.toggle_password()
-            self.wrap.grid_remove()
-            self.footer.grid_remove()
-            self.downloads.grid()
-            if not self.downloads.busy:
-                self.downloads.url.focus_set()
-        else:
-            self.downloads.grid_remove()
-            self.wrap.grid()
-            self.footer.grid()
+    def _build_network(self, wrap):
+        card = ctk.CTkFrame(wrap, fg_color=CARD, corner_radius=12, border_width=1, border_color=LINE)
+        card.grid(row=0, column=0, sticky="ew")
+        card.grid_columnconfigure(0, weight=1)
+        self.mode_choice = ctk.CTkSegmentedButton(
+            card, values=list(LABELS.values()), height=37, fg_color="#EAF0F6",
+            selected_color="#B6D9FB", selected_hover_color="#ABCDED",
+            unselected_color="#EAF0F6", unselected_hover_color="#DCE8F5",
+            corner_radius=8, border_width=3, text_color=TEXT,
+            font=ctk.CTkFont(family=FONT, size=13, weight="bold"),
+            command=lambda text: self._set_mode(next(k for k, v in LABELS.items() if v == text)))
+        self.mode_choice.grid(row=0, column=0, sticky="ew", padx=14, pady=13)
+        self.mode_choice.set(LABELS["smart"])
+        self.keep = ctk.CTkButton(card, text="保留", command=lambda: self._set_mode("keep"),
+                                  height=26, width=92, fg_color=PRIMARY, hover_color=PRIMARY_DK,
+                                  font=ctk.CTkFont(family=FONT, size=12, weight="bold"))
+        self.keep.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 10))
+        self.keep.grid_remove()
+
+    def _set_mode(self, mode):
+        if self.net_busy or self.closing or mode == self.net_state.mode:
+            return
+        if mode in ("v4", "v6"):
+            self._show()
+            blocked = "IPv4" if mode == "v6" else "IPv6"
+            if not self._confirm(f"启用{LABELS[mode]}后，整台电脑将阻断非回环 {blocked} 流量。\n"
+                                 "远控、校园网认证及 DNS 可能断开。\n\n"
+                                 "启用后请在倒计时内点「保留」，否则自动恢复。"):
+                self._display_mode(self.net_state)
+                return
+        self.net_busy = True
+        self.mode_choice.configure(state="disabled")
+        self.keep.grid_remove()
+        self.net.request(mode)
+
+    def _display_mode(self, state):
+        self.net_busy = False
+        self.net_state = state
+        self.mode_choice.configure(state="normal")
+        self.mode_choice.set(LABELS.get(state.mode, ""))
+        self.keep.grid_remove()
+        if state.deadline:
+            self.keep.grid()
+            self._countdown(state)
+        if self.icon:
+            self.icon.title = "%s · %s" % (APP_TITLE, LABELS.get(state.mode, "校园网守护"))
+            self.icon.update_menu()
+        if state.message:
+            self.log(state.message)
+            if not self.root.winfo_viewable() and not self.closing and state.mode != "smart":
+                self._notify("网络模式", state.message)
+
+    def _countdown(self, state):
+        if self.net_busy or self.net_state is not state or self.closing:
+            return
+        left = max(0, math.ceil(state.deadline - time.monotonic()))
+        self.keep.configure(text=f"保留  {left} 秒", state="normal" if left else "disabled")
+        if left:
+            self.root.after(500, lambda: self._countdown(state))
 
     # ------------------------------------------------------------ 主体
     def _build_body(self):
         self.wrap = wrap = ctk.CTkFrame(self.root, fg_color="transparent")
         wrap.grid(row=1, column=0, sticky="nsew", padx=16, pady=(14, 0))
         wrap.grid_columnconfigure(0, weight=1)
-        wrap.grid_rowconfigure(2, weight=1, minsize=90)
+        wrap.grid_rowconfigure(3, weight=1, minsize=85)
+        self._build_network(wrap)
 
         # --- 账号密码
         card = ctk.CTkFrame(wrap, fg_color=CARD, corner_radius=12,
                             border_width=1, border_color=LINE)
-        card.grid(row=0, column=0, sticky="ew")
-        card.grid_columnconfigure(0, weight=1)
+        card.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        card.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(card, text="账号", text_color="#5A6976",
                      font=ctk.CTkFont(family=FONT, size=12),
-                     anchor="w").grid(row=0, column=0, columnspan=2,
-                                      sticky="w", padx=20, pady=(10, 2))
+                     anchor="w").grid(row=0, column=0,
+                                      sticky="w", padx=(16, 12), pady=(14, 5))
         self.ent_user = ctk.CTkEntry(card, height=38, corner_radius=8,
                                      border_color="#D7DEE7", fg_color="#FBFCFE",
                                      font=ctk.CTkFont(family=FONT, size=14),
                                      placeholder_text="学号 / 工号")
-        self.ent_user.grid(row=1, column=0, columnspan=2, sticky="ew", padx=20)
+        self.ent_user.grid(row=0, column=1, sticky="ew", padx=(0, 16), pady=(14, 5))
         self.ent_user.insert(0, self.cfg.get("username", ""))
 
         ctk.CTkLabel(card, text="密码", text_color="#5A6976",
                      font=ctk.CTkFont(family=FONT, size=12),
-                     anchor="w").grid(row=2, column=0, columnspan=2,
-                                      sticky="w", padx=20, pady=(8, 2))
+                     anchor="w").grid(row=1, column=0,
+                                      sticky="w", padx=(16, 12), pady=(5, 14))
 
         # 密码格子: 外框 + 内嵌输入 + 右侧眼睛, 整体是一个"格子"
         pw = ctk.CTkFrame(card, fg_color="#FBFCFE", corner_radius=8,
                           border_width=1, border_color="#D7DEE7", height=40)
-        pw.grid(row=3, column=0, columnspan=2, sticky="ew", padx=20, pady=(0, 14))
+        pw.grid(row=1, column=1, sticky="ew", padx=(0, 16), pady=(5, 14))
         pw.grid_propagate(False)
         pw.grid_columnconfigure(0, weight=1)
 
@@ -397,7 +468,7 @@ class App:
         # --- 设置
         card2 = ctk.CTkFrame(wrap, fg_color=CARD, corner_radius=12,
                              border_width=1, border_color=LINE)
-        card2.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        card2.grid(row=2, column=0, sticky="ew", pady=(10, 0))
         card2.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(card2, text="检查间隔", text_color=TEXT,
@@ -428,22 +499,18 @@ class App:
         ctk.CTkLabel(card2, text="开机自动联网", text_color=TEXT,
                      font=ctk.CTkFont(family=FONT, size=12),
                      anchor="w").grid(row=1, column=0, sticky="w",
-                                      padx=(20, 8), pady=(8, 2))
+                                      padx=(20, 8), pady=(8, 14))
         self.sw_autostart = ctk.CTkSwitch(card2, text="", width=44,
                                           progress_color=PRIMARY,
                                           command=self._autostart_toggled)
-        self.sw_autostart.grid(row=1, column=1, sticky="e", padx=(0, 20), pady=(8, 2))
-        ctk.CTkLabel(card2, text="登录 Windows 前也能自动认证，首次启用需管理员授权。",
-                     text_color=MUTED, font=ctk.CTkFont(family=FONT, size=11),
-                     anchor="w", justify="left", wraplength=340).grid(
-            row=2, column=0, columnspan=2, sticky="w", padx=20, pady=(0, 10))
+        self.sw_autostart.grid(row=1, column=1, sticky="e", padx=(0, 20), pady=(8, 14))
         if cfgmod.task_exists():
             self.sw_autostart.select()
 
         # --- 状态(可拉伸区)
         self.card_status = ctk.CTkFrame(wrap, fg_color=CARD, corner_radius=12,
                                         border_width=1, border_color=LINE)
-        self.card_status.grid(row=2, column=0, sticky="nsew", pady=(10, 0))
+        self.card_status.grid(row=3, column=0, sticky="nsew", pady=(10, 0))
         self.card_status.grid_columnconfigure(0, weight=1)
         self.card_status.grid_rowconfigure(2, weight=1)
 
@@ -491,15 +558,23 @@ class App:
 
     # ------------------------------------------------------------ 托盘
     def _build_tray(self):
+        def mode_item(mode):
+            return pystray.MenuItem(LABELS[mode], lambda *_: self.out.put(("mode", mode)),
+                                    checked=lambda _: self.net_state.mode == mode, radio=True)
+
         menu = pystray.Menu(
             pystray.MenuItem("打开校园网", self.show_window, default=True),
-            pystray.MenuItem("IPv6 下载", lambda *_: self.out.put(("page", "IPv6 下载"))),
+            pystray.MenuItem("网络模式", pystray.Menu(
+                *(mode_item(mode) for mode in MODES))),
             pystray.MenuItem("立即重连", self.tray_reconnect),
             pystray.MenuItem("刷新状态", lambda *a: self.monitor.trigger()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("开机自动联网", self.tray_toggle_autostart,
                              checked=lambda item: cfgmod.task_exists()),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem(lambda _: "正在检查更新…" if self.manual_update else "检查更新",
+                             lambda *_: self.out.put(("check_update", None)),
+                             enabled=lambda _: not self.manual_update),
             pystray.MenuItem("退出", lambda *_: self.out.put(("quit", None))),
         )
         self.icon = pystray.Icon("ipgw-autoconnect", ICON_WARN,
@@ -619,7 +694,7 @@ class App:
 
     # ------------------------------------------------------------ 托盘动作
     def show_window(self, *a):
-        self.out.put(("page", "校园网"))
+        self.out.put(("show", None))
 
     def _show(self):
         self.root.deiconify()
@@ -639,25 +714,75 @@ class App:
         self.out.put(("toggle", None))
 
     def quit(self, *a):
-        if self.downloads.busy:
-            if not self._confirm("下载任务还在运行。停止并退出托盘？"):
-                return False
-            self.downloads.stop.set()
-        self.monitor.stop()
+        if not self.closing:
+            self.closing = True
+            self.monitor.stop()
+            self.mode_choice.configure(state="disabled")
+            if self.net.is_alive():
+                self.net.request("quit")
+            else:
+                self.out.put(("net_closed", None))
+
+    # ------------------------------------------------------------ 版本检查
+    def _auto_update(self):
+        if self.closing:
+            return
+        if not isinstance(self.last_update, int) or not 0 <= time.time() - self.last_update < UPDATE_PERIOD:
+            self._check_update(manual=False)
+        self.root.after(3600000, self._auto_update)
+
+    def _check_update(self, manual=True):
+        if self.closing:
+            return
+        self.manual_update |= manual
         if self.icon:
-            self.icon.stop()
-        self._wait_for_exit()
-        return True
+            self.icon.update_menu()
+        if self.checking_update:
+            return  # 手动检查可复用正在进行的后台请求。
+        self.checking_update = True
+        self.last_update = int(time.time())
+        _remember_update("LastUpdateCheck", self.last_update)
 
-    def _wait_for_exit(self):
-        if self.downloads.busy:
-            self.root.after(150, self._wait_for_exit)
-        else:
-            self.root.destroy()
+        def worker():
+            try:
+                result = update_check.fetch_latest()
+            except update_check.UpdateError as exc:
+                result = str(exc)
+            except Exception:
+                result = "无法读取版本信息，请稍后重试。"
+            self.out.put(("update_result", result))
+        threading.Thread(target=worker, name="IPGW update", daemon=True).start()
 
-    # ------------------------------------------------------------ 更新
+    def _update_result(self, result):
+        manual = self.manual_update
+        self.checking_update = self.manual_update = False
+        if self.closing:
+            return
+        if self.icon:
+            self.icon.update_menu()
+        title = f"{APP_TITLE} · 检查更新"
+        if isinstance(result, str):
+            if manual:
+                messagebox.showwarning(title, result, parent=self.root)
+            return
+        if not result.is_newer(APP_VER):
+            if manual:
+                messagebox.showinfo(title, f"当前已是最新版本 {APP_VER}。", parent=self.root)
+            return
+        if manual or result.version != self.notified_version:
+            self.notified_version = result.version
+            _remember_update("NotifiedVersion", result.version)
+            if not manual:
+                self._notify("发现新版本 " + result.version, "右键托盘图标，选择「检查更新」查看详情。")
+            elif messagebox.askyesno(title, f"当前版本 {APP_VER}，发现新版本 {result.version}。\n\n"
+                                     "打开 GitHub 发布页查看更新和下载？", parent=self.root):
+                try:
+                    os.startfile(result.url)
+                except OSError:
+                    messagebox.showwarning(title, f"无法打开浏览器。\n{result.url}", parent=self.root)
+
+    # ------------------------------------------------------------ 状态显示
     def _confirm(self, text):
-        from tkinter import messagebox
         return messagebox.askyesno(APP_TITLE, text)
 
     def log(self, msg):
@@ -690,13 +815,11 @@ class App:
                 rb = int(info["remain_bytes"])
             except (KeyError, ValueError, TypeError, OverflowError):
                 rb = None
-            self.downloads.set_balance(rb)
-            rem = size(rb) if rb is not None else "—"
+            rem = "%.2f GiB" % (rb / 1024**3) if rb is not None else "—"
             line = "上线 %s · 设备 %s · 余 %s" % (t, dev, rem)
             self.lbl_detail.configure(text=line)
         else:
             self.lbl_detail.configure(text="")
-            self.downloads.set_balance(None)
 
     def _notify(self, title, msg):
         if self.icon:
@@ -709,17 +832,35 @@ class App:
         try:
             while True:
                 kind, data = self.out.get_nowait()
-                if kind == "page":
-                    self._page(data)
+                if kind == "show":
                     self._show()
+                elif kind == "mode":
+                    self._set_mode(data)
+                elif kind == "check_update":
+                    self._check_update()
+                elif kind == "update_result":
+                    self.root.after(0, self._update_result, data)
+                elif kind == "network":
+                    self._display_mode(data)
+                elif kind == "traffic" and self.icon and self.net_state.mode:
+                    mib = sum(data.values()) / 1024 ** 2
+                    title = f"{APP_TITLE} · {LABELS[self.net_state.mode]} · {mib:.1f} MiB"
+                    if self.icon.title != title:
+                        self.icon.title = title
+                elif kind == "net_closed":
+                    if self.closing:
+                        if self.icon:
+                            self.icon.stop()
+                        self.root.destroy()
+                        return
+                    self._display_mode(State(message="网络模式服务已停止"))
                 elif kind == "toggle":
                     if self.sw_autostart.cget("state") == "normal":
                         self.sw_autostart.toggle()
                 elif kind == "autostart":
                     self._apply_autostart(data)
                 elif kind == "quit":
-                    if self.quit():
-                        return
+                    self.quit()
                 elif kind == "log":
                     self.log(data)
                 elif kind == "online":
@@ -739,7 +880,6 @@ class App:
                     self._badge(labels[kind], color)
                     self.lbl_status.configure(text="● " + labels[kind], text_color=color)
                     self.lbl_detail.configure(text=data)
-                    self.downloads.set_balance(None)
                     if self.icon:
                         self.icon.icon = ICON_OFF if kind == "failed" else ICON_WARN
                 elif kind == "notify":
@@ -809,8 +949,8 @@ def _listen_show_requests(lock, app):
                 try:
                     conn.settimeout(2)
                     data = conn.recv(32)
-                    if data in (b"show", b"download"):
-                        app.out.put(("page", "IPv6 下载" if data == b"download" else "校园网"))
+                    if data == b"show":
+                        app.out.put(("show", None))
                 except OSError:
                     continue
                 finally:
@@ -822,6 +962,15 @@ def _listen_show_requests(lock, app):
 
 def main():
     args = sys.argv[1:]
+
+    if len(args) == 3 and args[0] in ("--ip-guard", "--proxy-watch"):
+        import net_guard
+        handler = net_guard.guard_main if args[0] == "--ip-guard" else net_guard.watchdog_main
+        try:
+            handler(*args[1:])
+        except Exception:
+            sys.exit(1)
+        return
 
     if "--headless" in args:
         run_headless()
@@ -859,7 +1008,7 @@ def main():
             return
         try:
             s = socket.create_connection(("127.0.0.1", SINGLE_PORT), timeout=2)
-            s.sendall(b"download" if "--download" in args else b"show")
+            s.sendall(b"show")
             s.close()
         except Exception:
             print("%s 已在运行，请查看系统托盘。" % APP_TITLE)
@@ -868,8 +1017,6 @@ def main():
     _set_app_id()
 
     app = App(minimized=("--minimized" in args))
-    if "--download" in args:
-        app._page("IPv6 下载")
     _listen_show_requests(lock, app)
     app.run()
 

@@ -33,6 +33,10 @@ jobs:
         run: python -m pip install -r requirements.txt customtkinter==6.0.0 pystray==0.19.5 Pillow==12.3.0 pyinstaller==6.22.3
       - name: Run offline tests
         run: python -m unittest discover -v
+      - name: Validate Windows filter rules inside aborted transactions
+        env:
+          IPGW_TEST_WFP_STAGING: '1'
+        run: python -m unittest -v test_family_filter.TestWfpStaging
       - name: Build Windows executable
         run: python -m PyInstaller --noconfirm IPGW-AutoConnect.spec
       - name: Package only distributable files
@@ -41,7 +45,7 @@ jobs:
           $dir = New-Item -ItemType Directory -Path 'dist/IPGW-AutoConnect'
           $assets = New-Item -ItemType Directory -Path "$dir/assets"
           Copy-Item -LiteralPath 'assets/logo_neu.png','assets/logo_sapi.png' -Destination $assets
-          Copy-Item -LiteralPath 'dist/IPGW-AutoConnect.exe','LICENSE','README.md','screenshot.png','download.png' -Destination $dir
+          Copy-Item -LiteralPath 'dist/IPGW-AutoConnect.exe','LICENSE','README.md','screenshot.png' -Destination $dir
           Compress-Archive -LiteralPath $dir.FullName -DestinationPath 'dist/IPGW-AutoConnect.zip'
           Get-FileHash -LiteralPath 'dist/IPGW-AutoConnect.zip','dist/IPGW-AutoConnect.exe' | Format-List
       - name: Publish the tested build
