@@ -1,5 +1,8 @@
 # 账号配置 —— 里面是明文密码，绝对不要提交
 config.json
+.config-*.tmp
+*.ipgw.part
+*.ipgw.json
 
 # 运行日志
 logs/

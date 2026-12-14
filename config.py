@@ -5,6 +5,8 @@
 import os
 import sys
 import json
+import tempfile
+import threading
 import winreg
 
 if getattr(sys, "frozen", False):
@@ -17,6 +19,8 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "IPGW-AutoConnect"
 
+MAX_INTERVAL_MINUTES = int(threading.TIMEOUT_MAX // 60)
+
 DEFAULT = {
     "username": "",
     "password": "",
@@ -27,26 +31,56 @@ DEFAULT = {
 }
 
 
-def load() -> dict:
+def _normalize(data) -> dict:
     cfg = dict(DEFAULT)
-    if os.path.exists(CONFIG_PATH):
-        try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            cfg.update({k: v for k, v in data.items() if k in DEFAULT})
-        except Exception:
-            pass
+    if not isinstance(data, dict):
+        return cfg
+    for key, default in DEFAULT.items():
+        value = data.get(key)
+        if type(default) is int:
+            # 兼容旧配置中的数字字符串, 但不把 JSON 布尔值当作整数。
+            if type(value) not in (int, str, float):
+                continue
+            try:
+                value = int(value)
+            except (ValueError, OverflowError):
+                continue
+            if value < 1 or (key == "interval_minutes" and value > MAX_INTERVAL_MINUTES):
+                continue
+        if type(value) is type(default):
+            cfg[key] = value
     return cfg
 
 
-def save(cfg: dict) -> None:
-    data = {k: cfg.get(k, DEFAULT[k]) for k in DEFAULT}
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+def load() -> dict:
     try:
-        os.chmod(CONFIG_PATH, 0o600)
-    except Exception:
-        pass
+        with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
+            return _normalize(json.load(f))
+    except (OSError, ValueError, RecursionError):
+        return dict(DEFAULT)
+
+
+def save(cfg: dict) -> None:
+    if not isinstance(cfg, dict):
+        raise TypeError("Expected a configuration dictionary")
+    # 临时文件继承同目录权限, 让开机任务 SYSTEM 也能读取。
+    # Windows 上必须先关闭句柄再替换。写入或替换失败时保留旧文件并通知调用者。
+    f = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=os.path.dirname(CONFIG_PATH),
+        prefix=".config-", suffix=".tmp", delete=False,
+    )
+    try:
+        with f:
+            json.dump(_normalize(cfg), f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name, CONFIG_PATH)
+    except BaseException:
+        try:
+            os.unlink(f.name)
+        except OSError:
+            pass
+        raise
 
 
 # ------------------------------------------------------------------ 开机自启
@@ -187,10 +221,10 @@ def task_install() -> tuple:
         "if (Get-ScheduledTask -TaskName '%s' -ErrorAction SilentlyContinue) { 'TASK_INSTALLED' } "
         "else { 'TASK_NOT_CREATED' } "
         "} catch { 'TASK_ERROR: ' + $_.Exception.Message }"
-    ) % (exe, arg, wd, TASK_NAME, TASK_NAME)
+    ) % tuple(value.replace("'", "''") for value in (exe, arg, wd, TASK_NAME, TASK_NAME))
 
     code, out = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps])
-    if "TASK_INSTALLED" in out:
+    if code == 0 and "TASK_INSTALLED" in out.splitlines():
         return True, "ok"
     low = out.lower()
     if ("拒绝访问" in out or "access is denied" in low
@@ -200,10 +234,9 @@ def task_install() -> tuple:
 
 
 def task_remove() -> tuple:
-    ps = ("Unregister-ScheduledTask -TaskName '%s' -Confirm:$false "
-          "-ErrorAction SilentlyContinue; 'TASK_REMOVED'" % TASK_NAME)
-    code, out = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps])
-    return ("TASK_REMOVED" in out), out
+    # 直接检查 schtasks 的退出码, 避免 PowerShell 忽略注销错误后仍输出成功。
+    code, out = _run(["schtasks", "/delete", "/tn", TASK_NAME, "/f"])
+    return code == 0, out
 
 
 def task_run_now() -> tuple:

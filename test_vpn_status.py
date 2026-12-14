@@ -112,7 +112,8 @@ class TestSessionChecks(unittest.TestCase):
              patch.object(core, "login", return_value=(True, "ok")) as login, \
              patch("time.sleep", side_effect=wait), self.assertRaises(Done):
             try:
-                app.run_headless()
+                # 直接测主循环，不与本机已运行的 SYSTEM 任务争抢单实例端口。
+                app._run_headless_loop()
             finally:
                 log = (Path(directory) / "logs" / "auto.log").read_text(encoding="utf-8")
                 self.assertIn("未返回有效响应", log)

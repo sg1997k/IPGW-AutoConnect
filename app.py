@@ -18,6 +18,7 @@ IPGW-AutoConnect
 用法:  python app.py
 """
 
+import math
 import os
 import sys
 import queue
@@ -30,13 +31,14 @@ import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageTk
 import pystray
 
+from download_ui import DownloadPane, size
 import config as cfgmod
 import sso_core as core
 
 APP_NAME = "IPGW-AutoConnect"
 APP_TITLE = "IPGW-AutoConnect"
 APP_SUB = "Northeastern University · Campus Network"
-APP_VER = "1.1"
+APP_VER = "1.2"
 SINGLE_PORT = 47321
 
 # ---------------------------------------------------------------- 东大配色
@@ -244,9 +246,6 @@ class App:
 
         if not self.cfg.get("username"):
             self.log("欢迎使用。填写账号密码后点「保存设置」即可开始守护。")
-        elif minimized:
-            # 开机自启时只待在托盘里, 不弹窗打扰
-            self.root.after(300, self.root.withdraw)
 
     # ------------------------------------------------------------ 窗口
     def _build_window(self):
@@ -254,9 +253,11 @@ class App:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk(fg_color=BG)
-        self.root.title("%s — 校园网自动登录" % APP_TITLE)
-        self.root.geometry("420x600")
-        self.root.minsize(400, 550)
+        if self.minimized and self.cfg.get("username"):
+            self.root.withdraw()
+        self.root.title(f"{APP_TITLE} {APP_VER}")
+        self.root.geometry("440x600")
+        self.root.minsize(408, 550)
         self.root.resizable(True, True)
         self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         self.root.grid_rowconfigure(1, weight=1)
@@ -285,6 +286,11 @@ class App:
         self._build_header()
         self._build_body()
         self._build_footer()
+        self.downloads = DownloadPane(self.root, self._notify)
+        self.downloads.grid(row=1, column=0, rowspan=2, sticky="nsew", padx=16, pady=14)
+        self.downloads.grid_remove()
+        self.root.bind("<Control-d>", lambda _: self._page("IPv6 下载"))
+        self.root.bind("<Escape>", lambda _: self._page("校园网"))
 
     # ------------------------------------------------------------ 顶栏
     def _build_header(self):
@@ -295,29 +301,53 @@ class App:
 
         # 校徽
         mark = load_brand(100)
-        self._img_brand = ctk.CTkImage(light_image=mark, dark_image=mark, size=(42, 42))
+        self._img_brand = ctk.CTkImage(light_image=mark, dark_image=mark, size=(36, 36))
         ctk.CTkLabel(hd, image=self._img_brand, text="").grid(
-            row=0, column=0, padx=(18, 10), pady=11)
+            row=0, column=0, padx=(18, 10), pady=14)
 
         # 实验室徽标 —— 图片背景已处理成顶栏同色, 直接放即可无缝融合
         lab = load_lab_logo(84)
         if lab:
-            self._img_lab = ctk.CTkImage(light_image=lab, dark_image=lab, size=(42, 42))
+            self._img_lab = ctk.CTkImage(light_image=lab, dark_image=lab, size=(36, 36))
             ctk.CTkLabel(hd, image=self._img_lab, text="").grid(
-                row=0, column=1, sticky="w", pady=11)
+                row=0, column=1, sticky="w", pady=14)
+
+        self.tabs = ctk.CTkSegmentedButton(
+            hd, values=["校园网", "IPv6 下载"], command=self._page, height=34,
+            font=ctk.CTkFont(family=FONT, size=13, weight="bold"),
+            fg_color=PRIMARY_DK, selected_color="#2874B9", selected_hover_color="#2874B9",
+            unselected_color=PRIMARY_DK, unselected_hover_color="#164F82",
+            text_color="white", corner_radius=8, border_width=3)
+        self.tabs.grid(row=0, column=2, sticky="ew", padx=(15, 6))
+        self.tabs.set("校园网")
 
         # 状态
         self.badge = ctk.CTkLabel(hd, text=" 就绪 ", text_color="#FFFFFF",
                                   fg_color="#3C7AB8", corner_radius=10, height=24,
                                   font=ctk.CTkFont(family=FONT, size=11, weight="bold"))
-        self.badge.grid(row=0, column=2, sticky="e", padx=(8, 18))
+        self.badge.grid(row=0, column=3, sticky="e", padx=(6, 16))
+
+    def _page(self, page):
+        self.tabs.set(page)
+        if page == "IPv6 下载":
+            if self.ent_pass.cget("show") != "●":
+                self.toggle_password()
+            self.wrap.grid_remove()
+            self.footer.grid_remove()
+            self.downloads.grid()
+            if not self.downloads.busy:
+                self.downloads.url.focus_set()
+        else:
+            self.downloads.grid_remove()
+            self.wrap.grid()
+            self.footer.grid()
 
     # ------------------------------------------------------------ 主体
     def _build_body(self):
-        wrap = ctk.CTkFrame(self.root, fg_color="transparent")
+        self.wrap = wrap = ctk.CTkFrame(self.root, fg_color="transparent")
         wrap.grid(row=1, column=0, sticky="nsew", padx=16, pady=(14, 0))
         wrap.grid_columnconfigure(0, weight=1)
-        wrap.grid_rowconfigure(2, weight=1, minsize=150)
+        wrap.grid_rowconfigure(2, weight=1, minsize=90)
 
         # --- 账号密码
         card = ctk.CTkFrame(wrap, fg_color=CARD, corner_radius=12,
@@ -328,7 +358,7 @@ class App:
         ctk.CTkLabel(card, text="账号", text_color="#5A6976",
                      font=ctk.CTkFont(family=FONT, size=12),
                      anchor="w").grid(row=0, column=0, columnspan=2,
-                                      sticky="w", padx=20, pady=(16, 6))
+                                      sticky="w", padx=20, pady=(10, 2))
         self.ent_user = ctk.CTkEntry(card, height=38, corner_radius=8,
                                      border_color="#D7DEE7", fg_color="#FBFCFE",
                                      font=ctk.CTkFont(family=FONT, size=14),
@@ -339,12 +369,12 @@ class App:
         ctk.CTkLabel(card, text="密码", text_color="#5A6976",
                      font=ctk.CTkFont(family=FONT, size=12),
                      anchor="w").grid(row=2, column=0, columnspan=2,
-                                      sticky="w", padx=20, pady=(14, 6))
+                                      sticky="w", padx=20, pady=(8, 2))
 
         # 密码格子: 外框 + 内嵌输入 + 右侧眼睛, 整体是一个"格子"
         pw = ctk.CTkFrame(card, fg_color="#FBFCFE", corner_radius=8,
                           border_width=1, border_color="#D7DEE7", height=40)
-        pw.grid(row=3, column=0, columnspan=2, sticky="ew", padx=20, pady=(0, 18))
+        pw.grid(row=3, column=0, columnspan=2, sticky="ew", padx=20, pady=(0, 14))
         pw.grid_propagate(False)
         pw.grid_columnconfigure(0, weight=1)
 
@@ -373,9 +403,9 @@ class App:
         ctk.CTkLabel(card2, text="检查间隔", text_color=TEXT,
                      font=ctk.CTkFont(family=FONT, size=12),
                      anchor="w").grid(row=0, column=0, sticky="w",
-                                      padx=(20, 8), pady=(16, 0))
+                                      padx=(20, 8), pady=(12, 0))
         right = ctk.CTkFrame(card2, fg_color="transparent")
-        right.grid(row=0, column=1, sticky="e", padx=(0, 20), pady=(16, 0))
+        right.grid(row=0, column=1, sticky="e", padx=(0, 20), pady=(12, 0))
         self.ent_interval = ctk.CTkEntry(right, width=64, height=30, corner_radius=8,
                                          justify="center", border_color=LINE,
                                          fg_color="#FBFCFE",
@@ -398,18 +428,17 @@ class App:
         ctk.CTkLabel(card2, text="开机自动联网", text_color=TEXT,
                      font=ctk.CTkFont(family=FONT, size=12),
                      anchor="w").grid(row=1, column=0, sticky="w",
-                                      padx=(20, 8), pady=(14, 2))
+                                      padx=(20, 8), pady=(8, 2))
         self.sw_autostart = ctk.CTkSwitch(card2, text="", width=44,
                                           progress_color=PRIMARY,
                                           command=self._autostart_toggled)
-        self.sw_autostart.grid(row=1, column=1, sticky="e", padx=(0, 20), pady=(14, 2))
-        ctk.CTkLabel(card2, text="开启后重启电脑，停在锁屏界面也会自动连上网（需要一次管理员授权）",
-                     text_color="#8A97A4", font=ctk.CTkFont(family=FONT, size=10),
+        self.sw_autostart.grid(row=1, column=1, sticky="e", padx=(0, 20), pady=(8, 2))
+        ctk.CTkLabel(card2, text="登录 Windows 前也能自动认证，首次启用需管理员授权。",
+                     text_color=MUTED, font=ctk.CTkFont(family=FONT, size=11),
                      anchor="w", justify="left", wraplength=340).grid(
-            row=2, column=0, columnspan=2, sticky="w", padx=20, pady=(0, 16))
-        # 任务状态查询要走 PowerShell(约 1 秒), 放后台, 别卡住窗口出现
-        self.sw_autostart.deselect()
-        threading.Thread(target=self._initial_autostart_check, daemon=True).start()
+            row=2, column=0, columnspan=2, sticky="w", padx=20, pady=(0, 10))
+        if cfgmod.task_exists():
+            self.sw_autostart.select()
 
         # --- 状态(可拉伸区)
         self.card_status = ctk.CTkFrame(wrap, fg_color=CARD, corner_radius=12,
@@ -419,13 +448,13 @@ class App:
         self.card_status.grid_rowconfigure(2, weight=1)
 
         top = ctk.CTkFrame(self.card_status, fg_color="transparent")
-        top.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 0))
+        top.grid(row=0, column=0, sticky="ew", padx=20, pady=(12, 0))
         self.lbl_status = ctk.CTkLabel(top, text="● 未检测", text_color=MUTED,
                                        font=ctk.CTkFont(family=FONT, size=13, weight="bold"),
                                        anchor="w")
-        self.lbl_status.pack(side="left")
+        self.lbl_status.pack(side="left", padx=(0, 6))
         self.lbl_detail = ctk.CTkLabel(top, text="", text_color=MUTED,
-                                       font=ctk.CTkFont(family=FONT, size=11), anchor="e")
+                                       font=ctk.CTkFont(family=FONT, size=11), anchor="e", wraplength=235, justify="right")
         self.lbl_detail.pack(side="right")
 
         ctk.CTkFrame(self.card_status, height=1, fg_color=LINE).grid(
@@ -440,21 +469,21 @@ class App:
 
     # ------------------------------------------------------------ 底栏
     def _build_footer(self):
-        ft = ctk.CTkFrame(self.root, fg_color="transparent")
+        self.footer = ft = ctk.CTkFrame(self.root, fg_color="transparent")
         ft.grid(row=2, column=0, sticky="ew", padx=16, pady=(10, 14))
-        ft.grid_columnconfigure((0, 1, 2), weight=1)
+        ft.grid_columnconfigure((0, 1, 2), weight=1, uniform="buttons")
 
-        ctk.CTkButton(ft, text="保存设置", height=38, corner_radius=9,
+        ctk.CTkButton(ft, text="保存设置", height=38, width=90, corner_radius=9,
                       fg_color=PRIMARY, hover_color=PRIMARY_DK,
                       font=ctk.CTkFont(family=FONT, size=12, weight="bold"),
                       command=self.save_settings).grid(row=0, column=0, sticky="ew", padx=(0, 5))
 
-        ctk.CTkButton(ft, text="立即重连", height=38, corner_radius=9,
+        ctk.CTkButton(ft, text="立即重连", height=38, width=90, corner_radius=9,
                       fg_color="#2F80D8", hover_color="#2569B5",
                       font=ctk.CTkFont(family=FONT, size=12, weight="bold"),
                       command=self.reconnect_now).grid(row=0, column=1, sticky="ew", padx=5)
 
-        ctk.CTkButton(ft, text="注销", height=38, corner_radius=9,
+        ctk.CTkButton(ft, text="注销", height=38, width=90, corner_radius=9,
                       fg_color=CARD, hover_color="#FBEEEC", text_color=BAD,
                       border_width=1, border_color=LINE,
                       font=ctk.CTkFont(family=FONT, size=12),
@@ -463,16 +492,17 @@ class App:
     # ------------------------------------------------------------ 托盘
     def _build_tray(self):
         menu = pystray.Menu(
-            pystray.MenuItem("打开设置界面", self.show_window, default=True),
+            pystray.MenuItem("打开校园网", self.show_window, default=True),
+            pystray.MenuItem("IPv6 下载", lambda *_: self.out.put(("page", "IPv6 下载"))),
             pystray.MenuItem("立即重连", self.tray_reconnect),
             pystray.MenuItem("刷新状态", lambda *a: self.monitor.trigger()),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("开机自动启动", self.tray_toggle_autostart,
-                             checked=lambda item: cfgmod.autostart_enabled()),
+            pystray.MenuItem("开机自动联网", self.tray_toggle_autostart,
+                             checked=lambda item: cfgmod.task_exists()),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("退出", self.quit),
+            pystray.MenuItem("退出", lambda *_: self.out.put(("quit", None))),
         )
-        self.icon = pystray.Icon("ipgw-autoconnect", ICON_ON,
+        self.icon = pystray.Icon("ipgw-autoconnect", ICON_WARN,
                                  "%s · 校园网守护" % APP_TITLE, menu)
         threading.Thread(target=self.icon.run, daemon=True).start()
 
@@ -490,6 +520,8 @@ class App:
             cur = float(self.ent_interval.get() or "0")
         except ValueError:
             cur = 0.0
+        if not math.isfinite(cur):
+            cur = 0.0
         if value == "小时" and self._unit_cache == "分钟":
             new = cur / 60.0
         elif value == "分钟" and self._unit_cache == "小时":
@@ -497,95 +529,72 @@ class App:
         else:
             new = cur
         self.ent_interval.delete(0, "end")
-        self.ent_interval.insert(0, "%g" % round(new, 2))
+        self.ent_interval.insert(0, "%.9g" % new)
         self._unit_cache = value
 
     def _autostart_toggled(self):
         on = bool(self.sw_autostart.get())
-        if on:
-            if cfgmod.is_admin():
-                ok, msg = cfgmod.task_install()
-                if ok:
-                    cfgmod.autostart_enable()   # 登录后静默进托盘
-                    self.log("开机自动联网已开启（登录前也会连，开机不弹窗）")
-                    self.cfg["autostart"] = True
-                    cfgmod.save(self.cfg)
-                else:
-                    self.log("开启失败: %s" % msg)
-                    self.sw_autostart.deselect()
+        if not on and not self._confirm("关闭开机自动联网？\n重启后将不再自动认证。"):
+            self.sw_autostart.select()
+            return
+        self.sw_autostart.configure(state="disabled")
+        if not cfgmod.is_admin():
+            if cfgmod.relaunch_as_admin("--install-task" if on else "--remove-task"):
+                self.root.after(1200, lambda: self._sync_autostart(on))
             else:
-                if cfgmod.relaunch_as_admin("--install-task"):
-                    self.log("已请求管理员权限, 请在弹窗点「是」")
-                    self.root.after(1500, self._sync_autostart)
-                else:
-                    self.log("提权被取消, 无法创建开机任务")
-                    self.sw_autostart.deselect()
-        else:
-            if not self._confirm("确定关闭开机自动联网？\n\n"
-                                 "关闭后重启电脑不会自动认证，\n"
-                                 "需要自己打开网页登录。"):
-                self.sw_autostart.select()
-                return
-            if cfgmod.is_admin():
-                ok, msg = cfgmod.task_remove()
-                cfgmod.autostart_disable()
-                self.log("已关闭开机自动联网" if ok else "关闭失败: %s" % msg)
-            else:
-                if cfgmod.relaunch_as_admin("--remove-task"):
-                    self.log("已请求管理员权限, 请在弹窗点「是」")
-                self.root.after(3500, self._sync_autostart)
-            self.cfg["autostart"] = False
-            cfgmod.save(self.cfg)
+                self.log("管理员授权已取消")
+                self._apply_autostart(cfgmod.task_exists())
+            return
 
-    def _initial_autostart_check(self):
-        """启动时查一次任务状态(后台线程), 不重试。"""
-        try:
-            exists = cfgmod.task_exists()
-        except Exception:
-            exists = False
-
-        def _apply():
-            if exists:
-                self.sw_autostart.select()
-            else:
-                self.sw_autostart.deselect()
-        self.root.after(0, _apply)
-
-    def _sync_autostart(self, tries=0):
-        """提权是异步的, 而且用户点 UAC 的时间不确定。
-        所以放后台线程反复查(不卡界面), 最多等约 15 秒再判失败。"""
         def worker():
-            try:
-                exists = cfgmod.task_exists()
-            except Exception:
-                exists = False
-            self.root.after(0, lambda: self._apply_autostart(exists, tries))
+            ok, msg = cfgmod.task_install() if on else cfgmod.task_remove()
+            if ok:
+                cfgmod.autostart_set(on)
+            else:
+                self.out.put(("log", "设置开机联网失败 · %s" % msg))
+            self.out.put(("autostart", cfgmod.task_exists()))
         threading.Thread(target=worker, daemon=True).start()
 
-    def _apply_autostart(self, exists, tries):
+    def _sync_autostart(self, expected, tries=0):
+        exists = cfgmod.task_exists()
+        if exists != expected and tries < 10:
+            self.root.after(1500, lambda: self._sync_autostart(expected, tries + 1))
+            return
+        if exists != expected:
+            self.log("未确认计划任务变更，请检查管理员授权")
+        self._apply_autostart(exists)
+
+    def _apply_autostart(self, exists):
+        self.sw_autostart.configure(state="normal")
         if exists:
             self.sw_autostart.select()
-            self.log("开机自动联网: 已启用")
-            return
-        if tries < 4:
-            self.root.after(3000, lambda: self._sync_autostart(tries + 1))
         else:
             self.sw_autostart.deselect()
-            self.log("开机自动联网: 未启用(任务没建成, 可能是授权被取消)")
+        self.log("开机自动联网已开启" if exists else "开机自动联网已关闭")
+        self.cfg["autostart"] = exists
+        if self.icon:
+            self.icon.update_menu()
 
     def save_settings(self):
-        self.cfg["username"] = self.ent_user.get().strip()
-        self.cfg["password"] = self.ent_pass.get()
         try:
-            val = float(self.ent_interval.get().strip() or "3")
-        except ValueError:
-            val = 3
-        if self._unit_cache == "小时":
-            val *= 60
-        self.cfg["interval_minutes"] = max(1, int(val))
-        self.cfg["autostart"] = bool(self.sw_autostart.get())
-        cfgmod.save(self.cfg)
-        self.log("设置已保存 · 每 %d 分钟检查一次" % self.cfg["interval_minutes"])
+            val = float(self.ent_interval.get().strip())
+            if self._unit_cache == "小时":
+                val *= 60
+            if not 1 <= round(val) <= cfgmod.MAX_INTERVAL_MINUTES:
+                raise ValueError
+        except (ValueError, OverflowError):
+            self.log("请输入有效的检查间隔，最短 1 分钟")
+            self.ent_interval.focus_set()
+            return
+        cfg = dict(self.cfg, username=self.ent_user.get().strip(), password=self.ent_pass.get(),
+                   interval_minutes=round(val), autostart=bool(self.sw_autostart.get()))
+        try:
+            cfgmod.save(cfg)
+        except OSError:
+            self.log("保存失败，请检查程序目录的写入权限和磁盘空间")
+            return
+        self.cfg = cfg
+        self.log("设置已保存 · 每 %d 分钟检查一次" % cfg["interval_minutes"])
         self.monitor.trigger()
 
     def reconnect_now(self):
@@ -593,18 +602,24 @@ class App:
         self.save_settings()
 
     def do_logout(self):
-        if not self._confirm("确定断开当前校园网连接？\n断开后网络会立刻不可用，直到重新登录。"):
+        if not self._confirm("确定断开当前校园网连接？\n连接可能中断，后台自动联网仍会尝试重连。"):
             return
         threading.Thread(target=self._logout_worker, daemon=True).start()
 
     def _logout_worker(self):
-        core.logout(int(self.cfg.get("ac_id", 1)))
-        self.out.put(("offline", {}))
-        self.out.put(("log", "已注销当前连接"))
+        try:
+            result = core.logout(int(self.cfg.get("ac_id", 1)))
+            if result.get("error") == "ok":
+                self.out.put(("offline", {}))
+                self.out.put(("log", "已注销，后台守护仍可能自动重连"))
+            else:
+                self.out.put(("log", "网关未确认注销，请检查当前连接"))
+        except Exception:
+            self.out.put(("log", "注销失败，网络或网关异常"))
 
     # ------------------------------------------------------------ 托盘动作
     def show_window(self, *a):
-        self.root.after(0, self._show)
+        self.out.put(("page", "校园网"))
 
     def _show(self):
         self.root.deiconify()
@@ -612,6 +627,8 @@ class App:
         self.root.focus_force()
 
     def hide_to_tray(self):
+        if self.ent_pass.cget("show") != "●":
+            self.toggle_password()
         self.root.withdraw()
         self._notify("仍在后台运行", "关闭窗口只是收进托盘")
 
@@ -619,19 +636,24 @@ class App:
         self.monitor.trigger()
 
     def tray_toggle_autostart(self, *a):
-        cur = cfgmod.autostart_enabled()
-        cfgmod.autostart_set(not cur)
-        self.root.after(0, self.sw_autostart.select if not cur
-                        else self.sw_autostart.deselect)
+        self.out.put(("toggle", None))
 
     def quit(self, *a):
-        try:
-            self.monitor.stop()
-            if self.icon:
-                self.icon.stop()
-        except Exception:
-            pass
-        self.root.after(0, self.root.destroy)
+        if self.downloads.busy:
+            if not self._confirm("下载任务还在运行。停止并退出托盘？"):
+                return False
+            self.downloads.stop.set()
+        self.monitor.stop()
+        if self.icon:
+            self.icon.stop()
+        self._wait_for_exit()
+        return True
+
+    def _wait_for_exit(self):
+        if self.downloads.busy:
+            self.root.after(150, self._wait_for_exit)
+        else:
+            self.root.destroy()
 
     # ------------------------------------------------------------ 更新
     def _confirm(self, text):
@@ -644,6 +666,8 @@ class App:
         def _w():
             self.txt_log.configure(state="normal")
             self.txt_log.insert("end", "%s  %s\n" % (stamp, msg))
+            if int(self.txt_log.index("end-1c").split(".")[0]) > 300:
+                self.txt_log.delete("1.0", "51.0")
             self.txt_log.see("end")
             self.txt_log.configure(state="disabled")
         self.root.after(0, _w)
@@ -657,15 +681,22 @@ class App:
         else:
             self.lbl_status.configure(text="● 未连接 / 已掉线", text_color=BAD)
         if info:
-            add = info.get("add_time")
-            t = datetime.fromtimestamp(int(add)).strftime("%m-%d %H:%M") if add else "—"
+            try:
+                t = datetime.fromtimestamp(int(info["add_time"])).strftime("%m-%d %H:%M")
+            except (KeyError, ValueError, TypeError, OSError, OverflowError):
+                t = "—"
             dev = info.get("online_device_total", "—")
-            rb = info.get("remain_bytes")
-            rem = "%.2f GB" % (int(rb) / 1024 ** 3) if rb is not None else "—"
+            try:
+                rb = int(info["remain_bytes"])
+            except (KeyError, ValueError, TypeError, OverflowError):
+                rb = None
+            self.downloads.set_balance(rb)
+            rem = size(rb) if rb is not None else "—"
             line = "上线 %s · 设备 %s · 余 %s" % (t, dev, rem)
             self.lbl_detail.configure(text=line)
         else:
             self.lbl_detail.configure(text="")
+            self.downloads.set_balance(None)
 
     def _notify(self, title, msg):
         if self.icon:
@@ -678,7 +709,18 @@ class App:
         try:
             while True:
                 kind, data = self.out.get_nowait()
-                if kind == "log":
+                if kind == "page":
+                    self._page(data)
+                    self._show()
+                elif kind == "toggle":
+                    if self.sw_autostart.cget("state") == "normal":
+                        self.sw_autostart.toggle()
+                elif kind == "autostart":
+                    self._apply_autostart(data)
+                elif kind == "quit":
+                    if self.quit():
+                        return
+                elif kind == "log":
                     self.log(data)
                 elif kind == "online":
                     self._badge(" 在线 ", OK)
@@ -697,6 +739,7 @@ class App:
                     self._badge(labels[kind], color)
                     self.lbl_status.configure(text="● " + labels[kind], text_color=color)
                     self.lbl_detail.configure(text=data)
+                    self.downloads.set_balance(None)
                     if self.icon:
                         self.icon.icon = ICON_OFF if kind == "failed" else ICON_WARN
                 elif kind == "notify":
@@ -704,7 +747,7 @@ class App:
                     self._notify(t, m)
         except queue.Empty:
             pass
-        self.root.after(800, self._poll)
+        self.root.after(200, self._poll)
 
     def run(self):
         self.root.mainloop()
@@ -764,9 +807,12 @@ def _listen_show_requests(lock, app):
             try:
                 conn, _ = lock.accept()
                 try:
+                    conn.settimeout(2)
                     data = conn.recv(32)
-                    if b"show" in data:
-                        app.root.after(0, app._show)
+                    if data in (b"show", b"download"):
+                        app.out.put(("page", "IPv6 下载" if data == b"download" else "校园网"))
+                except OSError:
+                    continue
                 finally:
                     conn.close()
             except Exception:
@@ -797,7 +843,8 @@ def main():
 
     if "--remove-task" in args:
         ok, msg = cfgmod.task_remove()
-        cfgmod.autostart_disable()
+        if ok:
+            cfgmod.autostart_disable()
         import ctypes
         ctypes.windll.user32.MessageBoxW(
             None,
@@ -808,9 +855,11 @@ def main():
     lock = acquire_single_instance()
     if lock is None:
         # 已经有实例在跑: 让它把窗口亮出来, 然后自己退出
+        if "--minimized" in args:
+            return
         try:
             s = socket.create_connection(("127.0.0.1", SINGLE_PORT), timeout=2)
-            s.sendall(b"show")
+            s.sendall(b"download" if "--download" in args else b"show")
             s.close()
         except Exception:
             print("%s 已在运行，请查看系统托盘。" % APP_TITLE)
@@ -819,6 +868,8 @@ def main():
     _set_app_id()
 
     app = App(minimized=("--minimized" in args))
+    if "--download" in args:
+        app._page("IPv6 下载")
     _listen_show_requests(lock, app)
     app.run()
 
@@ -828,4 +879,6 @@ if __name__ == "__main__":
         main()
     except Exception:
         traceback.print_exc()
-        input("程序异常退出，按回车关闭…")
+        if sys.stdin and sys.stdin.isatty():
+            input("程序异常退出，按回车关闭…")
+        raise

@@ -20,9 +20,9 @@ import re
 import json
 import time
 import base64
-import random
+import secrets
 import socket
-import struct
+import ssl
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -87,15 +87,40 @@ def _make_opener():
 
 
 def _ssl_ctx():
-    import ssl
-    return ssl._create_unverified_context()
+    return ssl.create_default_context()
+
+
+@contextmanager
+def _open(opener, request, timeout):
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            yield response
+    except urllib.error.HTTPError as ex:
+        # HTTPError 本身也持有响应流，open 抛错时不会进入上面的 with。
+        ex.close()
+        raise
+
+
+def _request_error(stage, ex):
+    # 异常文本可能包含带票据的 URL、响应正文或代理信息。
+    reason = ex.reason if isinstance(ex, urllib.error.URLError) else ex
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        detail = "服务器证书校验失败"
+    elif isinstance(reason, socket.gaierror):
+        detail = "域名解析失败"
+    elif isinstance(reason, TimeoutError):
+        detail = "请求超时"
+    else:
+        detail = "网络或服务异常"
+    return "%s（%s）" % (stage, detail)
 
 
 def _get(opener, url, referer=None, timeout=TIMEOUT) -> str:
     h = {"User-Agent": UA, "Accept": "*/*"}
+    request = urllib.request.Request(url, headers=h)
     if referer:
-        h["Referer"] = referer
-    with opener.open(urllib.request.Request(url, headers=h), timeout=timeout) as r:
+        request.add_unredirected_header("Referer", referer)
+    with _open(opener, request, timeout) as r:
         return r.read().decode("utf-8", "replace")
 
 
@@ -140,7 +165,7 @@ def rsa_encrypt(msg: bytes, n, e) -> str:
     pad = k - len(msg) - 3
     if pad < 8:
         raise ValueError("待加密内容过长")
-    ps = bytes(random.randint(1, 255) for _ in range(pad))
+    ps = bytes(secrets.randbelow(255) + 1 for _ in range(pad))
     em = b"\x00\x02" + ps + b"\x00" + msg
     return base64.b64encode(pow(int.from_bytes(em, "big"), e, n).to_bytes(k, "big")).decode()
 
@@ -181,7 +206,7 @@ def internet_available():
     """通过系统网络路径验证 HTTPS 204；不携带校园网凭据或 Cookie。"""
     url = "https://connectivitycheck.platform.hicloud.com/generate_204"
     try:
-        with urllib.request.build_opener(_NoRedirect()).open(url, timeout=4) as reply:
+        with _open(urllib.request.build_opener(_NoRedirect()), url, timeout=4) as reply:
             return reply.status == 204 and not reply.read(1)
     except (OSError, HTTPException, ValueError):
         return False
@@ -200,20 +225,26 @@ def _authentication_slot():
             yield True
 
 
+def _ticket_from_url(url):
+    parts = urllib.parse.urlsplit(url or "")
+    if parts.scheme not in ("http", "https") or parts.hostname != PORTAL:
+        return None
+    tickets = urllib.parse.parse_qs(parts.query, keep_blank_values=True).get("ticket", [])
+    return tickets[0] if len(tickets) == 1 and tickets[0].strip() else None
+
 
 def login(username: str, password: str, ac_id: int = 1) -> Tuple[bool, str]:
     """执行统一认证登录。返回 (成功?, 说明)。"""
     if not username or not password:
         return False, "账号或密码为空"
-    n, e = _parse_pubkey(RSA_PUBLIC_KEY)
-    opener = _make_opener()
     login_url = "%s/tpass/login?service=%s" % (SSO, urllib.parse.quote(SERVICE, safe=""))
 
     # 1. 登录页
     try:
+        opener = _make_opener()
         html = _get(opener, login_url)
     except Exception as ex:
-        return False, "认证页打不开(可能没网): %s" % ex
+        return False, _request_error("认证页打不开", ex)
 
     m_lt = re.search(r'name="lt"\s+value="([^"]+)"', html)
     if not m_lt:
@@ -223,8 +254,13 @@ def login(username: str, password: str, ac_id: int = 1) -> Tuple[bool, str]:
     execution = m_ex.group(1) if m_ex else "e1s1"
 
     # 2. 提交(只发 rsa, 不发明文密码)
+    try:
+        n, e = _parse_pubkey(RSA_PUBLIC_KEY)
+        encrypted = rsa_encrypt((username + password).encode("utf-8"), n, e)
+    except ValueError:
+        return False, "认证信息加密失败，请检查账号和密码长度"
     body = urllib.parse.urlencode({
-        "rsa": rsa_encrypt((username + password).encode("utf-8"), n, e),
+        "rsa": encrypted,
         "ul": str(len(username)),
         "pl": str(len(password)),
         "lt": lt,
@@ -238,21 +274,20 @@ def login(username: str, password: str, ac_id: int = 1) -> Tuple[bool, str]:
         "Origin": SSO,
     }
     try:
-        r = opener.open(urllib.request.Request(login_url, data=body, headers=hdr), timeout=25)
-        final_url = r.geturl()
-        page = r.read().decode("utf-8", "replace")
+        with _open(opener, urllib.request.Request(login_url, data=body, headers=hdr), 25) as r:
+            ticket = _ticket_from_url(r.geturl())
+            page = "" if ticket else r.read().decode("utf-8", "replace")
     except Exception as ex:
-        return False, "认证提交失败: %s" % ex
+        return False, _request_error("认证提交失败", ex)
 
-    m_ticket = re.search(r"ticket=([^&\s]+)", final_url or "")
-    if not m_ticket and "智慧东大" in page and "统一身份认证" not in page:
+    if not ticket and "智慧东大" in page and "统一身份认证" not in page:
         # 邮箱验证页, 再跳一次
         try:
-            r2 = opener.open(urllib.request.Request(login_url, headers={"User-Agent": UA}), timeout=25)
-            m_ticket = re.search(r"ticket=([^&\s]+)", r2.geturl() or "")
-        except Exception:
-            pass
-    if not m_ticket:
+            with _open(opener, urllib.request.Request(login_url, headers={"User-Agent": UA}), 25) as r:
+                ticket = _ticket_from_url(r.geturl())
+        except Exception as ex:
+            return False, _request_error("认证跳转失败", ex)
+    if not ticket:
         # 只认明确的错误文案, 免得抓到页面上无关的词(比如"密码面板")误导用户
         hint = re.search(
             r"(密码错误|密码不正确|账号或密码错误|验证码错误|账号已被锁定|账号或密码不正确|用户不存在|无效的用户名)",
@@ -261,29 +296,27 @@ def login(username: str, password: str, ac_id: int = 1) -> Tuple[bool, str]:
             return False, "认证未通过: %s" % hint.group(1)
         return False, "认证未通过(请检查账号密码是否正确; 也可能是账号需要扫码/邮箱验证)"
 
-    ticket = m_ticket.group(1)
-
     # 3. 建连 —— 必须是 /v1/ 这个 JSON 接口
-    api_url = "http://%s/v1/srun_portal_sso?ac_id=%s&ticket=%s" % (PORTAL, ac_id, ticket)
+    referer = "http://%s/v1/srun_portal_sso?%s" % (PORTAL, urllib.parse.urlencode({"ac_id": ac_id}))
+    api_url = referer + "&" + urllib.parse.urlencode({"ticket": ticket})
     try:
-        resp = _get(opener, api_url, referer=api_url, timeout=15)
+        resp = _get(opener, api_url, referer=referer, timeout=15)
     except Exception as ex:
-        return False, "建连接口失败: %s" % ex
+        return False, _request_error("建连接口失败", ex)
 
     # 接口返回 {"code":0,...} 成功; {"code":1,"message":"ip_already_online_error"} 已在线
     try:
         data = json.loads(resp)
-        code = data.get("code")
-        msg = str(data.get("message") or "")
-        if code in (0, "0"):
-            return True, "登录成功"
-        if "already_online" in msg:
-            return True, "已经在线"
-        return False, "建连被拒: %s" % (msg or resp[:80])
-    except Exception:
-        return True, "已提交认证"
-
-    # 4. 复查(一般 code=0 已生效, 这里兜底确认一下)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        return False, "建连接口响应格式无效"
+    code = data.get("code")
+    if (type(code) is int and code == 0) or code == "0":
+        return True, "登录成功"
+    if data.get("message") in ("ip_already_online_error", "already_online"):
+        return True, "已经在线"
+    return False, "校园网网关拒绝建连"
 
 
 def confirm_online(username: str, wait_sec: int = 20) -> Tuple[bool, str]:
@@ -308,15 +341,15 @@ def logout(ac_id: int = 1) -> dict:
     ip = local_ip()
     if not ip:
         return {"error": "no_ip"}
-    opener = _make_opener()
     try:
+        opener = _make_opener()
         text = _get(opener, "http://%s/cgi-bin/srun_portal?%s" % (
             PORTAL, urllib.parse.urlencode({
                 "callback": "cb", "action": "logout",
                 "ip": ip, "ac_id": str(ac_id), "_": int(time.time() * 1000)})))
         return _jsonp(text)
     except Exception as ex:
-        return {"error": "request_failed", "detail": repr(ex)}
+        return {"error": "request_failed", "detail": _request_error("注销失败", ex)}
 
 
 @dataclass

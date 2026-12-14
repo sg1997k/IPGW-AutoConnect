@@ -17,7 +17,8 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # Pillow 会在开发机上发现可选的科学计算依赖，图标渲染不需要它们。
+    excludes=['numpy', 'matplotlib', 'IPython', 'pytest'],
     noarchive=False,
     optimize=0,
 )
@@ -43,4 +44,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=['app.ico'],
+    version='version_info.txt',
 )

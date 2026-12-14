@@ -2,9 +2,35 @@
 
 IPGW-AutoConnect 是东北大学校园网的 Windows 自动登录工具，主要用于无人值守的实验室电脑和工作站。设备重启后即使停在 Windows 登录界面，程序也能在网络就绪后自动完成校园网认证。平时也可以挂在系统托盘里，定期检查掉线并尝试重连。
 
-[下载 Windows 版 IPGW-AutoConnect.zip](https://github.com/sg1997k/IPGW-AutoConnect/releases/latest/download/IPGW-AutoConnect.zip)
+[下载已发布的 Windows 版](https://github.com/sg1997k/IPGW-AutoConnect/releases/latest/download/IPGW-AutoConnect.zip) · [版本记录](https://github.com/sg1997k/IPGW-AutoConnect/releases)
 
-![IPGW-AutoConnect 设置界面](screenshot.png)
+<img src="screenshot.png" width="360" alt="校园网设置示例"> <img src="download.png" width="360" alt="IPv6 下载线路检测示例">
+
+## IPv6 下载（1.2 起）
+
+按东北大学信网办[《信息化与网络服务指南》常见问题第 5 条](https://xwb.neu.edu.cn/2019/0909/c10010a262842/page.htm)，校园网有线和无线访问校内及 IPv6 资源不计流量。**只有本工具下载页和 `v6get.py` 发起的文件请求会限定 IPv6**。浏览器、网盘、Steam、包管理器及其他程序仍按各自的网络设置工作。
+
+1. 从托盘右键菜单或窗口顶部打开「IPv6 下载」，也可在窗口中按 `Ctrl+D`。只想体验时，点「填入示例」，得到清华镜像站的 Ubuntu 校验清单链接。
+2. 粘贴 HTTPS **文件直链**。点「检测线路」，程序会向实际下载地址请求首字节，显示最终域名、对端 IPv6、大小和可用的续传能力。检测与正式下载是两次请求，一次性链接请直接下载。
+3. 有发布方提供的 SHA-256 时可填入校验值，再点「另存并下载」。程序不会覆盖同名文件，不会自动运行下载内容。关闭窗口后下载可在托盘继续。
+4. 支持字节范围且提供强 ETag 的文件可以暂停、继续。重新启动程序后，粘贴相同直链并选择原保存路径即可尝试续传。保留同目录的 `.ipgw.part` 和 `.ipgw.json`。如果链接过期或文件变化，请选择新文件名重下。
+
+每次连接、跳转和续传都重新检查公网 IPv6 地址并验证 HTTPS 证书。无可用 IPv6、遇到 HTTP 降级或返回登录网页时会停止。程序不读取浏览器 Cookie，不把校园网账号交给下载站，也不改系统代理、路由或 DNS。带签名的私有直链请勿分享。
+
+部分公开的 Ubuntu、Debian、Anaconda 和 Miniconda 链接会提供「改用清华镜像」按钮，点击后才替换为[清华大学开源软件镜像站](https://mirrors.tuna.tsinghua.edu.cn/)的对应路径。镜像可能存在同步延迟，建议核对上游校验值。其他只有 IPv4 的站点请寻找发布方提供的 IPv6 镜像。
+
+**如何核对计费**　下载前后可以点「刷新余量」。括号里的变化是本次与上次读取的账户余量之差。统计可能延迟，也会受其他联网设备和后台程序影响。系统级 VPN、隧道或网关地址转换仍可能改变实际出口。请以学校[上网费用查询](https://ipgw.neu.edu.cn/)为准。
+
+### 命令行
+
+Windows 版运行 `IPGW-AutoConnect.exe --download` 可直接打开下载页。使用源码时，以下命令只需 Python 3.10 以上的标准库，不依赖托盘程序或校园网账号。
+
+```powershell
+python v6get.py --probe "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-releases/24.04/SHA256SUMS"
+python v6get.py "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-releases/24.04/SHA256SUMS" -o SHA256SUMS
+```
+
+加 `--sha256` 和 64 位十六进制摘要即可自动校验。命令行可能保留历史记录，私密链接建议使用下载页。
 
 ## 首次使用
 
@@ -19,7 +45,7 @@ IPGW-AutoConnect 是东北大学校园网的 Windows 自动登录工具，主要
 
 定时重启或断电恢复后自动开机需要在 Windows 或设备上另行配置。开机后仍需有线网络或 Wi-Fi 已接入，且设备能访问校园网认证服务。要用远程桌面、Tailscale、ToDesk 等工具连回电脑，还需要远程服务能在登录前启动，并且远程访问所需的网络路径可用。
 
-启用后重启电脑并停留在登录界面，从另一台设备测试实际使用的远程连接。随后查看程序目录下的 `logs/auto.log`，确认有本次开机的运行和认证记录。开机阶段认证失败时，无界面模式会重试。若日志显示 `getaddrinfo failed`，检查开机阶段的网络接入和 DNS。若显示认证失败，先用学校统一身份认证网页核对账号状态和密码。
+启用后重启电脑并停留在登录界面，从另一台设备测试实际使用的远程连接。随后查看程序目录下的 `logs/auto.log`，确认有本次开机的运行和认证记录。开机阶段认证失败时，无界面模式会重试。若日志显示「域名解析失败」，检查开机阶段的网络接入和 DNS。若显示认证失败，先用学校统一身份认证网页核对账号状态和密码。
 
 ## 开着 VPN 时怎样判断是否掉线
 
@@ -33,7 +59,7 @@ IPGW-AutoConnect 是东北大学校园网的 Windows 自动登录工具，主要
 - **手动操作**　在界面保存设置、立即重连或注销当前校园网会话。状态区显示认证状态、上线时间、在线设备数、剩余流量和运行日志。
 - **系统托盘**　关闭窗口后程序会留在托盘。双击图标可重新打开设置，右键菜单可重连、刷新状态或退出托盘界面。
 
-校园网认证请求直连学校认证服务，不使用系统代理。
+校园网认证请求直连学校认证服务，不使用系统代理。统一身份认证页面使用 HTTPS 并校验证书。现有网关协议仍有 HTTP 环节，建议只在可信校园网络环境中使用。
 
 账号和密码保存在程序目录的 `config.json` 中，密码为明文。分享程序时请使用原始下载包，避免分享含有个人配置的运行目录。
 
@@ -45,7 +71,7 @@ IPGW-AutoConnect 是东北大学校园网的 Windows 自动登录工具，主要
 
 ## 从源码运行
 
-在 Windows 上使用 Python 3.10 或以上版本，执行 `python -m pip install -r requirements.txt` 后运行 `python app.py`。也可以双击 `启动.bat`。安装 PyInstaller 6 后，运行 `python -m PyInstaller IPGW-AutoConnect.spec` 即可生成 Windows 可执行文件。
+在 Windows 上使用 Python 3.10 或以上版本，执行 `python -m pip install -r requirements.txt` 后运行 `python app.py`。也可以双击 `启动.bat`。使用 `python -m unittest discover -v` 运行离线测试。安装 PyInstaller 6 后，运行 `python -m PyInstaller IPGW-AutoConnect.spec` 即可生成 Windows 可执行文件。
 
 ## 许可与致谢
 
