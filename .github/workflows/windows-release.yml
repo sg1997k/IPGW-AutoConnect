@@ -1,0 +1,54 @@
+name: Windows release
+
+# Publish only with a release note and a matching "release: YYYY-MM-DD" commit on main.
+on:
+  push:
+    branches: [main]
+    paths: ['releases/*.md']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: "startsWith(github.event.head_commit.message, 'release: ')"
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+      - name: Check release notes
+        shell: pwsh
+        run: |
+          $title = git log -1 --format=%s
+          if ($title -notmatch '^release: (\d{4}-\d{2}-\d{2}(?:\.\d+)?)$') { throw 'Invalid release tag' }
+          $tag = $Matches[1]
+          if (!(Test-Path -LiteralPath "releases/$tag.md" -PathType Leaf)) { throw 'Missing release notes' }
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Install build dependencies
+        run: python -m pip install -r requirements.txt customtkinter==6.0.0 pystray==0.19.5 Pillow==12.3.0 pyinstaller==6.22.3
+      - name: Run offline tests
+        run: python -m unittest discover -v
+      - name: Build Windows executable
+        run: python -m PyInstaller --noconfirm IPGW-AutoConnect.spec
+      - name: Package only distributable files
+        shell: pwsh
+        run: |
+          $dir = New-Item -ItemType Directory -Path 'dist/IPGW-AutoConnect'
+          $assets = New-Item -ItemType Directory -Path "$dir/assets"
+          Copy-Item -LiteralPath 'assets/logo_neu.png','assets/logo_sapi.png' -Destination $assets
+          Copy-Item -LiteralPath 'dist/IPGW-AutoConnect.exe','LICENSE','README.md','screenshot.png','download.png' -Destination $dir
+          Compress-Archive -LiteralPath $dir.FullName -DestinationPath 'dist/IPGW-AutoConnect.zip'
+          Get-FileHash -LiteralPath 'dist/IPGW-AutoConnect.zip','dist/IPGW-AutoConnect.exe' | Format-List
+      - name: Publish the tested build
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Item -LiteralPath 'dist/IPGW-AutoConnect.exe').VersionInfo.ProductVersion
+          if (!$version) { throw 'Missing version resource' }
+          gh release create $env:TAG dist/IPGW-AutoConnect.zip dist/IPGW-AutoConnect.exe --target $env:GITHUB_SHA --title "IPGW-AutoConnect $version" --notes-file "releases/$env:TAG.md" --latest
