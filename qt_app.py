@@ -21,6 +21,8 @@ import update_check
 from app_version import NAME, VERSION
 from desktop_core import Monitor, UPDATE_PERIOD, _listen_show_requests, single_instance
 from net_control import Network, State
+from network_log import NetworkLog
+from desktop_core import RECONNECT_QUESTION
 from net_relay import LABELS
 
 ASSETS = Path(__file__).resolve().parent / "assets"
@@ -89,8 +91,9 @@ class Window(QWidget):
         self.preview = preview
         self.cfg = {} if preview else config.load()
         self.out = queue.Queue()
-        self.net = Network(self.out)
-        self.monitor = Monitor(self.out)
+        diagnostics = None if preview else NetworkLog(config.BASE_DIR)
+        self.net = Network(self.out, diagnostics)
+        self.monitor = Monitor(self.out, diagnostics)
         self.state = State("smart")
         self.busy = self.closing = self.checking = self.manual = False
         self.last_check = None if preview else config.update_value("LastUpdateCheck")
@@ -183,7 +186,7 @@ class Window(QWidget):
         self.logs.setMinimumHeight(48)
         info.addWidget(self.logs, 1)
         actions = row(body, button("保存设置", self.save, "primary"),
-                      button("立即重连", self.save), button("注销", self.logout, "danger"))
+                      button("立即重连", self.reconnect_now), button("注销", self.logout, "danger"))
         for index in range(3):
             actions.setStretch(index, 1)
 
@@ -199,7 +202,7 @@ class Window(QWidget):
             action.triggered.connect(lambda checked=False, m=mode: self.select(m))
             self.group.addAction(action)
             self.choices[mode] = action
-        menu.addAction("立即重连", self.monitor.trigger)
+        menu.addAction("立即重连", lambda: self.reconnect_now(save=False))
         menu.addSeparator()
         self.updates = menu.addAction("检查更新", lambda: self.check(True))
         menu.addAction("退出", self.quit)
@@ -241,7 +244,7 @@ class Window(QWidget):
         if not ok:
             self.log("登录启动设置失败，请检查目录权限。")
 
-    def save(self):
+    def save(self, *, wake=True):
         minutes = self.interval.value() * (60 if self.units.currentIndex() else 1)
         cfg = dict(self.cfg, username=self.username.text().strip(), password=self.password.text(),
                    interval_minutes=minutes, autostart=self.startup.isChecked())
@@ -252,6 +255,19 @@ class Window(QWidget):
             return
         self.cfg = cfg
         self.log("设置已保存")
+        if wake:
+            self.monitor.trigger()
+        return True
+
+    def reconnect_now(self, *, save=True):
+        if self.busy or self.closing or (save and not self.save(wake=False)):
+            return
+        if self.monitor.offer_smart():
+            self.reopen()
+            if QMessageBox.question(self, NAME, RECONNECT_QUESTION, QMessageBox.Yes | QMessageBox.No,
+                                    QMessageBox.No) == QMessageBox.Yes:
+                self.select("smart")
+                return
         self.monitor.trigger()
 
     def logout(self):
@@ -294,6 +310,7 @@ class Window(QWidget):
 
     def display(self, state):
         self.state = state
+        self.monitor.set_mode(state.mode)
         self.busy = False
         self.refresh_buttons()
         self.tray.setToolTip(f"{NAME} · {LABELS.get(state.mode, '校园网守护')}")
@@ -364,7 +381,7 @@ class Window(QWidget):
                 details.append(f"余 {int(data['remain_bytes']) / 1024**3:.2f} GiB")
             except (KeyError, ValueError, TypeError, OverflowError):
                 pass
-        self.detail.setText(" · ".join(details))
+        self.detail.setText(data if isinstance(data, str) else " · ".join(details))
 
     def poll(self):
         if self.state.deadline:

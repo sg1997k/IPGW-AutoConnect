@@ -1,5 +1,7 @@
 import http.client
 import queue
+import socket
+from urllib.error import URLError
 import unittest
 from unittest.mock import Mock, patch
 
@@ -13,6 +15,55 @@ ONLINE = 'cb({"error":"ok","user_name":"sample"});'
 
 
 class TestSessionChecks(unittest.TestCase):
+    def test_gateway_diagnostics_under_strict_ipv6_do_not_leak_or_submit(self):
+        for error, expected, reason in [
+            (socket.gaierror("PRIVATE"), "解析失败", "dns"), (TimeoutError("PRIVATE"), "超时", "timeout"),
+            (PermissionError("PRIVATE"), "受限", "blocked"), (OSError(10051, "PRIVATE"), "不可达", "unreachable"),
+            (ConnectionRefusedError("PRIVATE"), "拒绝", "refused"),
+            (ConnectionResetError("PRIVATE"), "中断", "reset")]:
+            with patch.object(core, "_get", side_effect=URLError(error)), \
+                    patch.object(core, "internet_available", return_value=False), \
+                    patch.object(core, "login") as login:
+                result = app.check_configured_connection(CFG, "v6")
+                self.assertEqual((result.state, result.reason), ("unknown", reason))
+                self.assertIn(expected, result.message)
+                self.assertIn("智能选择", result.message)
+                self.assertNotIn("PRIVATE", result.message)
+                self.assertNotIn("URLError", result.message)
+                login.assert_not_called()
+
+    def test_second_204_can_prevent_false_login(self):
+        from unittest.mock import MagicMock
+        response = MagicMock()
+        response.__enter__.return_value.status = 204
+        response.__enter__.return_value.read.return_value = b""
+        opener = Mock()
+        opener.open.side_effect = [TimeoutError(), response]
+        with patch.object(core, "_get", return_value=OFFLINE), \
+                patch("urllib.request.build_opener", return_value=opener), patch.object(core, "login") as login:
+            result = app.check_configured_connection(CFG)
+            self.assertEqual(result.state, "reachable")
+            self.assertEqual(opener.open.call_count, 2)
+            login.assert_not_called()
+
+    def test_mode_change_discards_stale_status_and_checks_again(self):
+        monitor = app.Monitor(queue.Queue(), Mock())
+        monitor.set_mode("v6")
+        monitor.last_state = "unknown"
+        self.assertTrue(monitor.offer_smart())
+        def check(cfg, mode):
+            if mode == "v6":
+                monitor.set_mode("smart")
+                return core.Connection("failed", "STALE")
+            return core.Connection("online", "OK", reason="ok")
+        with patch.object(app.cfgmod, "load", return_value=CFG), \
+                patch.object(app, "check_configured_connection", side_effect=check), \
+                patch.object(monitor._wake, "wait", side_effect=lambda _: monitor.stop()):
+            monitor.run()
+        self.assertFalse(monitor.offer_smart())
+        self.assertEqual(list(monitor.out.queue), [("online", {}), ("log", "OK")])
+        monitor.log.assert_called_once_with(模式="smart", 认证="online", 网关="ok")
+
     def check(self, replies, internet=False):
         with patch.object(core, "_get", side_effect=replies), \
              patch.object(core, "internet_available", return_value=internet) as probe, \

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import socket
 import stat
+import time
 from urllib.parse import quote, urlencode
 
 import config
@@ -23,6 +24,10 @@ _CHECKS = ("https://www.gstatic.com/generate_204",
 
 
 class ClashError(RuntimeError):
+    pass
+
+
+class ManualSelection(ClashError):
     pass
 
 
@@ -153,6 +158,9 @@ class ClashLink:
         self.path = "/proxies/" + quote(self.cfg.group, safe="")
         self.original = self.selected = self.current()
         self.nodes = self.cfg.pair(self.original)
+        self._last_mode = None
+        self._candidate = None
+        self._recover_at = 0
         if not self.nodes:
             raise ClashError("找不到对应的 IPv4 和 IPv6 线路")
 
@@ -169,7 +177,7 @@ class ClashLink:
 
     def check(self):
         if self.current() != self.selected:
-            raise ClashError("检测到手动切换，已停止自动选择")
+            raise ManualSelection("检测到手动切换，已停止自动选择")
 
     def _works(self, family):
         node = quote(self.nodes[family], safe="")
@@ -186,16 +194,31 @@ class ClashLink:
     def apply(self, mode):
         self.check()
         target = mode
+        continuing = self._last_mode == mode == "smart"
+        self._last_mode = mode
         if mode == "smart":
             if self._works("v6"):
                 target = "v6"
             elif self._works("v4"):
                 target = "v4"
             else:
+                self._candidate = None
                 self.check()
                 return False  # 两边都不通时不来回切换，等待下次探测。
         name = self.nodes[target]
         self.check()
+        if continuing and name != self.selected:
+            # 一次异常只触发复查。回到 IPv6 还需等冷却结束，当前 IPv4 也失败时除外。
+            waiting = target == "v6" and time.monotonic() < self._recover_at
+            if self._candidate != target or waiting:
+                self._candidate = target
+                if target == "v4":
+                    return False
+                if self._works("v4"):
+                    self.check()
+                    return True
+                self.check()
+        self._candidate = None
         if name != self.selected:
             # 配对中只有一个非原始节点。直到证实恢复成功，始终保留其恢复记录。
             if name != self.original:
@@ -207,6 +230,11 @@ class ClashLink:
             self.selected = name
             if name == self.original:
                 _clear()
+        if mode == "smart" and target == "v4":
+            if not continuing or not self._recover_at:
+                self._recover_at = time.monotonic() + 120
+        else:
+            self._recover_at = 0
         return True
 
     def restore(self):

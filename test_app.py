@@ -55,6 +55,27 @@ class TestSettings(unittest.TestCase):
         self.view.net.request.assert_called_once_with("quit")
         self.view.root.destroy.assert_not_called()
 
+    def test_declined_force_does_not_highlight_unapplied_mode(self):
+        self.view.net_busy = self.view.closing = False
+        self.view.net_state = app.State("smart")
+        self.view._confirm.return_value = False
+        app.App._set_mode(self.view, "v6")
+        self.view.mode_choice.set.assert_called_once_with("智能选择")
+        self.view.net.request.assert_not_called()
+
+    @patch.object(app.messagebox, "askyesno")
+    def test_reconnect_needs_consent_to_leave_ipv6(self, ask):
+        self.view.net_busy = self.view.closing = False
+        self.view.monitor.offer_smart.return_value = True
+        ask.return_value = False
+        app.App.reconnect_now(self.view, save=False)
+        self.view._set_mode.assert_not_called()
+        self.view.monitor.trigger.assert_called_once()
+        ask.return_value = True
+        app.App.reconnect_now(self.view, save=False)
+        self.view._set_mode.assert_called_once_with("smart")
+        self.view.monitor.trigger.assert_called_once()
+
 
 @patch.object(app, "_remember_update")
 @patch.object(app, "messagebox")

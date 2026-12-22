@@ -10,6 +10,8 @@ import sso_core as core
 
 SINGLE_PORT = 47321
 UPDATE_PERIOD = 24 * 3600
+RECONNECT_QUESTION = ("强制 IPv6 可能阻断校园网认证。切回智能选择并立即重试吗？\n\n"
+                      "切回后允许使用 IPv4。选择「否」会保留强制 IPv6 并重新检查。")
 
 
 def _base_dir():
@@ -29,11 +31,11 @@ def acquire_single_instance():
         return None
 
 
-def check_configured_connection(cfg):
+def check_configured_connection(cfg, mode=None):
     if not cfg.get("username") or not cfg.get("password"):
         return core.Connection("idle", "尚未填写账号密码")
     try:
-        return core.check_connection(cfg["username"], cfg["password"], int(cfg.get("ac_id", 1)))
+        return core.check_connection(cfg["username"], cfg["password"], int(cfg.get("ac_id", 1)), mode=mode)
     except Exception as ex:
         return core.Connection("unknown", "状态检查暂时失败（%s）" % type(ex).__name__)
 
@@ -48,9 +50,12 @@ def next_check(state, failures, interval):
 
 
 class Monitor(threading.Thread):
-    def __init__(self, out: "queue.Queue"):
+    def __init__(self, out: "queue.Queue", log=None):
         super().__init__(daemon=True)
         self.out = out
+        self.log = log
+        self.mode = "smart"
+        self.last_state = None
         self._stopping = threading.Event()
         self._wake = threading.Event()
 
@@ -61,22 +66,39 @@ class Monitor(threading.Thread):
     def trigger(self):
         self._wake.set()
 
+    def set_mode(self, mode):
+        if self.mode != mode:
+            self.mode = mode
+            self.last_state = None
+            self.trigger()
+
+    def offer_smart(self):
+        return self.mode == "v6" and self.last_state in ("unknown", "failed", "reachable", "pending")
+
     def run(self):
         failures = 0
-        last_state = None
+        previous = None
         while not self._stopping.is_set():
             self._wake.clear()
             cfg = cfgmod.load()
             interval = max(1, int(cfg.get("interval_minutes", 3)))
-            result = check_configured_connection(cfg)
+            mode = self.mode
+            result = check_configured_connection(cfg, mode)
+            if mode != self.mode or self._stopping.is_set():
+                continue  # 切换期间得到的旧结果不能覆盖新模式的状态。
+            if self.log:
+                self.log(模式=mode or "off", 认证="restored" if result.restored else result.state,
+                         网关=result.reason)
             self.out.put((result.state, result.info if result.state == "online" else result.message))
-            if last_state != result.state or result.restored:
+            current = mode, result.state, result.reason
+            if previous != current or result.restored:
                 self.out.put(("log", result.message))
                 if result.restored:
                     self.out.put(("notify", ("已重新连上", result.message)))
                 elif result.state == "failed":
                     self.out.put(("notify", ("校园网认证失败", result.message)))
-            last_state = result.state
+            previous = current
+            self.last_state = result.state
             wait, failures = next_check(result.state, failures, interval)
             if not self._stopping.is_set():
                 self._wake.wait(wait)

@@ -158,10 +158,13 @@ class Relay:
     def __init__(self):
         self.mode = None
         self.upstream = None
+        self.paused = False
+        self.tunnel = "unknown"
         self.failed_at = 0.0
         self.server = None
         self.tasks = set()
         self.tls_ok = {}
+        self.retry_v6 = {}
         self.tls = ssl.create_default_context()
         self.stats = {"v6": 0, "v4": 0, "original": 0}
 
@@ -172,6 +175,13 @@ class Relay:
     async def switch(self, mode, upstream=None):
         if mode not in (*MODES, None):
             raise ValueError("未知网络模式")
+        if mode and mode == self.mode and upstream == self.upstream:
+            return
+        if mode == self.mode == "smart" and upstream and self.upstream:
+            # 已经建好的 CONNECT 仍由原上游处理。新请求才使用新端口。
+            self.upstream = upstream
+            self.failed_at = 0.0
+            return
         self.mode = None
         pending = list(self.tasks)
         for task in pending:
@@ -179,6 +189,7 @@ class Relay:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self.tls_ok.clear()
+        self.retry_v6.clear()
         self.stats = dict.fromkeys(self.stats, 0)
         self.upstream = upstream
         self.failed_at = 0.0
@@ -237,6 +248,8 @@ class Relay:
             raise
 
     async def connect(self, request):
+        if self.paused:
+            raise OSError("正在确认系统代理")
         # 串联时由控制器选择到 VPS 的地址族。目标域名留给 Clash，绝不抢先直连。
         if self.mode and self.upstream:
             try:
@@ -244,16 +257,34 @@ class Relay:
             except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
                 self.failed_at = time.monotonic()
                 raise
-        if self.mode in ("smart", "v6"):
-            try:
-                timeout = V6_WAIT if self.mode == "smart" else 10
-                return "v6", await asyncio.wait_for(self._direct(request, socket.AF_INET6), timeout)
-            except (OSError, ValueError, asyncio.TimeoutError):
-                if self.mode != "smart":
-                    raise
-        if self.mode in ("smart", "v4"):
+        if self.mode == "v6":
+            return "v6", await asyncio.wait_for(self._direct(request, socket.AF_INET6), 10)
+        if self.mode == "v4" or (self.mode == "smart" and self.tunnel == "v4"):
+            # 检测到只有 IPv4 走隧道，避免主动尝试隧道外的 IPv6。
             return "v4", await asyncio.wait_for(self._direct(request, socket.AF_INET), V4_WAIT)
-        raise OSError("未接管")
+        if self.mode != "smart":
+            raise OSError("未接管")
+
+        # 只记住该目标上 IPv6 失败、IPv4 成功的结果。不会全局降级或重发请求。
+        key = (request.host, request.port, self.tunnel)
+        prefer_v4 = self.retry_v6.get(key, 0) > time.monotonic()
+        lanes = (("v6", socket.AF_INET6, V6_WAIT), ("v4", socket.AF_INET, V4_WAIT))
+        if prefer_v4:
+            lanes = lanes[::-1]
+        for index, (lane, family, timeout) in enumerate(lanes):
+            try:
+                pair = await asyncio.wait_for(self._direct(request, family), timeout)
+            except (OSError, ValueError, asyncio.TimeoutError):
+                if index:
+                    raise
+                continue
+            if lane == "v6":
+                self.retry_v6.pop(key, None)
+            elif not prefer_v4:
+                if len(self.retry_v6) >= 512:
+                    self.retry_v6.clear()
+                self.retry_v6[key] = time.monotonic() + 60
+            return lane, pair
 
     async def _relay(self, reader, writer, lane=None, watch=None):
         while True:

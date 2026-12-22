@@ -64,6 +64,21 @@ class DesktopTests(unittest.TestCase):
         w.poll()
         self.assertEqual(w.detail.text(), "")
 
+    def test_reconnect_prompts_only_in_strict_ipv6_with_gateway_issue(self):
+        w = self.window
+        w.display(qt.State("v6"))
+        w.monitor.last_state = "unknown"
+        with patch.object(qt.QMessageBox, "question", return_value=qt.QMessageBox.No) as ask:
+            w.reconnect_now(save=False)
+            self.assertTrue(w.net.commands.empty())
+            ask.return_value = qt.QMessageBox.Yes
+            w.reconnect_now(save=False)
+            self.assertEqual(w.net.commands.get_nowait(), "smart")
+            w.display(qt.State("smart"))
+            w.reconnect_now(save=False)
+            self.assertEqual(ask.call_count, 2)
+            self.assertTrue(w.net.commands.empty())
+
     def test_stable_update_does_not_open_browser_without_permission(self):
         w = self.window
         release = qt.update_check.Release("9.0.0", "https://github.com/sg1997k/IPGW-AutoConnect/releases")

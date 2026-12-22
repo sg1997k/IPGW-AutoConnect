@@ -108,6 +108,23 @@ class TestRelay(unittest.IsolatedAsyncioTestCase):
                     await self.relay.connect(request)
                 writer.close.assert_called_once()
 
+    async def test_tunnel_controls_only_new_smart_direct_connections(self):
+        await self.relay.switch("smart")
+        for policy, family in [("v4", V4), ("dual", V6), ("split", V6), ("v6", V6), ("none", V6)]:
+            self.relay.tunnel = policy
+            with patch.object(self.relay, "_direct", return_value="ok") as dial:
+                await self.relay.connect(SITE)
+                dial.assert_awaited_once_with(SITE, family)
+        self.relay.tunnel = "v4"
+        with patch.object(self.relay, "_direct", side_effect=OSError) as dial:
+            with self.assertRaises(OSError):
+                await self.relay.connect(SITE)
+            dial.assert_awaited_once_with(SITE, V4)
+        await self.relay.switch("v6")
+        with patch.object(self.relay, "_direct", return_value="ok") as dial:
+            await self.relay.connect(SITE)
+            dial.assert_awaited_once_with(SITE, V6)
+
     async def test_smart_direct_ipv6_success_no_ipv4(self):
         await self.relay.switch("smart")
         ip = "2001:db8::1"
@@ -137,6 +154,7 @@ class TestRelay(unittest.IsolatedAsyncioTestCase):
     async def test_smart_ipv4_only_after_ipv6_failed_or_cancelled(self):
         await self.relay.switch("smart")
         for hang in (False, True):
+            self.relay.retry_v6.clear()
             events = []
 
             async def direct(request, family):
@@ -153,6 +171,22 @@ class TestRelay(unittest.IsolatedAsyncioTestCase):
             with patch.object(nr, "V6_WAIT", 0.03), patch.object(self.relay, "_direct", direct):
                 self.assertEqual(await self.relay.connect(SITE), ("v4", "ipv4"))
                 self.assertEqual(events, [V6, "done", V4])
+
+    async def test_smart_negative_cache_is_local_and_expires(self):
+        await self.relay.switch("smart")
+        other = nr.Request("other.example", 443, b"")
+        with patch.object(self.relay, "_direct", side_effect=[OSError(), "v4", "v4", "v6", "v6",
+                                                              OSError(), "v4", OSError(), "v6"]) as dial:
+            for request in (SITE, SITE, other):
+                await self.relay.connect(request)
+            self.assertEqual(dial.await_args_list, [call(SITE, V6), call(SITE, V4),
+                                                    call(SITE, V4), call(other, V6)])
+            self.relay.retry_v6[SITE.host, 443, "unknown"] = 0
+            self.assertEqual(await self.relay.connect(SITE), ("v6", "v6"))
+            self.assertEqual(await self.relay.connect(SITE), ("v4", "v4"))
+            self.assertEqual(await self.relay.connect(SITE), ("v6", "v6"))
+            self.assertEqual(dial.await_args_list[-2:], [call(SITE, V4), call(SITE, V6)])
+            self.assertFalse(self.relay.retry_v6)
 
     async def test_original_is_the_only_route_in_every_mode(self):
         for mode in ("v6", "smart", "v4"):
@@ -297,6 +331,17 @@ class TestRelay(unittest.IsolatedAsyncioTestCase):
             peer.write(payload)
             self.assertEqual(await asyncio.wait_for(client.readexactly(len(payload)), 2), payload)
             self.assertEqual(self.relay.stats["original"], len(payload))
+            for upstream in [self.relay.upstream, 60111, 60112]:
+                await self.relay.switch("smart", upstream)
+                peer.write(b"ping")
+                self.assertEqual(await asyncio.wait_for(client.readexactly(4), 2), b"ping")
+                browser.write(b"pong")
+                self.assertEqual(await asyncio.wait_for(remote.readexactly(4), 2), b"pong")
+            with patch.object(self.relay, "_original", return_value="new") as original:
+                self.assertEqual(await self.relay.connect(SITE), ("original", "new"))
+                original.assert_awaited_once()
+                self.assertEqual(self.relay.upstream, 60112)
+            direct.assert_not_awaited()
             await asyncio.wait_for(self.relay.switch("v6"), 2)
             self.assertEqual(await asyncio.wait_for(client.read(), 2), b"")
             self.assertEqual(await asyncio.wait_for(remote.read(), 2), b"")

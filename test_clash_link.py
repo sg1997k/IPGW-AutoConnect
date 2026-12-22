@@ -82,17 +82,38 @@ class TestClashLink(unittest.TestCase):
         self.assertEqual(self.writes, [V6, V4, V4, V6])
         self.assertFalse(self.probes)
 
-    def test_smart_prefers_ipv6_retries_and_recovers(self):
+    @patch.object(cl.time, "monotonic")
+    def test_smart_prefers_ipv6_retries_and_recovers(self, clock):
         link = cl.ClashLink(PORT)
-        for delay, expected in ((150, V6), (cl.ClashError("未响应"), V4), (100, V6)):
+        for seconds, delay, expected, ok in [
+                (0, 150, V6, True), (60, 0, V6, False), (68, 100, V6, True),
+                (130, cl.ClashError("未响应"), V6, False), (138, 0, V4, True),
+                (198, 100, V4, True), (210, 110, V4, True), (258, 100, V6, True)]:
+            clock.return_value = seconds
             self.delays = {V6: delay, V4: 1}
             self.probes.clear()
-            self.assertTrue(link.apply("smart"))
+            self.assertEqual(link.apply("smart"), ok)
             self.assertEqual(self.now, expected)
-            self.assertEqual(self.probes, [V6] if expected == V6 else [V6] * len(cl._CHECKS) + [V4])
+            self.assertEqual(self.probes[0], V6)
         self.assertEqual(self.writes, [V6, V4, V6])
         link.restore()
         self.assertEqual(self.now, V4)
+
+    def test_recovery_needs_two_successes_even_after_cooldown(self):
+        link = cl.ClashLink(PORT)
+        with patch.object(cl.time, "monotonic", side_effect=[100, 300, 360, 420]):
+            for delay, target in ((0, V4), (5, V4), (0, V4), (10, V4), (20, V6)):
+                self.delays = {V6: delay, V4: 10}
+                self.assertTrue(link.apply("smart"))
+                self.assertEqual(self.now, target)
+
+    def test_only_working_ipv6_can_rescue_bad_ipv4_in_cooldown(self):
+        link = cl.ClashLink(PORT)
+        self.delays = {V6: 0, V4: 10}
+        self.assertTrue(link.apply("smart"))
+        self.delays = {V6: 10, V4: 0}
+        self.assertTrue(link.apply("smart"))
+        self.assertEqual(self.now, V6)
 
     def test_both_unreachable_preserves_previous_selection(self):
         link = cl.ClashLink(PORT)

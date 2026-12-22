@@ -16,8 +16,9 @@ class TestNetwork(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         for name in ("Relay", "Guard", "ProxyLease", "ClashLink", "start_watchdog",
-                     "current_upstream", "recover_selector"):
+                     "current_upstream", "recover_selector", "tunnel_route"):
             stack.enter_context(patch.object(nc, name, autospec=True))
+        nc.tunnel_route.return_value = "none"
         self.clock = stack.enter_context(patch.object(nc, "time")).monotonic
         self.clock.return_value = START
         self.guard = nc.Guard.return_value
@@ -92,6 +93,15 @@ class TestNetwork(unittest.TestCase):
         self.assertIn("未通过", self.active[0].via)
         self.assertEqual(self.relay.switch.await_args_list, [call("smart", UPSTREAM), call(None)])
 
+    def test_failed_probe_rechecks_once_then_backs_off_without_reset(self):
+        self.clash.apply.side_effect = [True, nc.ClashError("PRIVATE"), False, True]
+        self.drive((0, "smart"), (60, "tick"), (67, "tick"), (68, "tick"),
+                   (76, "tick"), (127, "tick"), (128, "tick"))
+        self.assertEqual(self.clash.apply.call_count, 4)
+        self.assertEqual(self.relay.switch.await_args_list, [call("smart", UPSTREAM), call(None)])
+        self.assertNotIn("PRIVATE", self.messages)
+        self.assertEqual([s.via for s in self.active], ["IPv6", "网络未通过检测", "IPv6"])
+
     def test_denied_elevation_changes_neither_selector_nor_proxy(self):
         self.guard.apply.side_effect = RuntimeError("未获得管理员授权")
         self.drive((0, "v6"))
@@ -135,11 +145,11 @@ class TestNetwork(unittest.TestCase):
         self.guard.close.assert_called()
 
     def test_auto_follows_proxy_on_off_and_changes_without_restart(self):
-        nc.current_upstream.side_effect = [None, UPSTREAM, UPSTREAM + 1, None]
+        nc.current_upstream.side_effect = [None, UPSTREAM, UPSTREAM + 1, None, None]
         ports = iter([None, UPSTREAM, UPSTREAM + 1, None])
         self.lease.acquire.side_effect = lambda *a, **k: setattr(self.lease, "upstream", next(ports))
-        self.lease.owned.side_effect = [True, False, True, False, True, False, True]
-        self.drive((0, "tick"), (2, "tick"), (4, "tick"), (6, "tick"))
+        self.lease.owned.side_effect = [True, False, True, False, True, False, False, True]
+        self.drive((0, "tick"), (2, "tick"), (4, "tick"), (6, "tick"), (9, "tick"))
         self.relay.start.assert_awaited_once()
         self.assertEqual(self.relay.switch.await_args_list,
                          [call("smart", None), call("smart", UPSTREAM),
@@ -149,11 +159,11 @@ class TestNetwork(unittest.TestCase):
         self.assertEqual(self.clash.restore.call_count, 2)
 
     def test_external_proxy_off_preserves_confirmed_filter(self):
-        nc.current_upstream.side_effect = [UPSTREAM, None]
-        self.lease.owned.side_effect = [True, True, False, True]
+        nc.current_upstream.side_effect = [UPSTREAM, None, None]
+        self.lease.owned.side_effect = [True, True, False, False, True]
         self.lease.acquire.side_effect = lambda *a, **k: setattr(
             self.lease, "upstream", UPSTREAM if self.clock() == START else None)
-        self.drive((0, "v6"), (1, "keep"), (5, "tick"))
+        self.drive((0, "v6"), (1, "keep"), (5, "tick"), (8, "tick"))
         self.assertEqual(self.relay.switch.await_args_list, [call("v6", UPSTREAM), call("v6", None), call(None)])
         self.guard.apply.assert_called_once_with("v6")
         self.guard.close.assert_called_once_with()
@@ -161,12 +171,18 @@ class TestNetwork(unittest.TestCase):
         self.assertEqual(self.active[-1].deadline, 0)
 
     def test_proxy_guard_fight_pauses_instead_of_continual_writes(self):
+        nc.current_upstream.side_effect = lambda: UPSTREAM + int(self.clock() - START)
+        self.lease.acquire.side_effect = lambda *a, **k: setattr(
+            self.lease, "upstream", UPSTREAM + int(self.clock() - START))
         self.lease.owned.side_effect = [True] + [False, True] * 3 + [False]
         self.drive((0, "smart"), (1, "tick"), (2, "tick"), (3, "tick"), (4, "tick"), (6, "tick"))
         self.assertIn("频繁", self.messages)
         self.assertEqual(self.lease.acquire.call_count, 4)
 
     def test_lost_ownership_during_retry_rolls_back(self):
+        nc.current_upstream.side_effect = [UPSTREAM, UPSTREAM + 1]
+        self.lease.acquire.side_effect = lambda *a, **k: setattr(
+            self.lease, "upstream", UPSTREAM + int(self.clock() - START))
         self.lease.owned.side_effect = lambda: self.clock() == START
         self.drive((0, "smart"), (1, "tick"))
         self.assertEqual(self.lease.acquire.call_count, 2)
@@ -193,11 +209,56 @@ class TestNetwork(unittest.TestCase):
         self.guard.close.assert_called()
 
     def test_clash_or_system_proxy_failure_cannot_release_confirmed_filter(self):
+        nc.current_upstream.side_effect = [UPSTREAM, OSError(), OSError()]
         self.lease.owned.side_effect = lambda: self.clock() < START + 5
         self.drive((0, "v6"), (2, "keep"), (6, "tick"), (9, "tick"))
         self.guard.close.assert_called_once_with()  # 只在明确退出时解除
         self.assertEqual(self.active[-1].mode, "v6")
         self.assertIn("仍生效", self.active[-1].message)
+
+    def test_same_proxy_rewrite_yields_without_retaking_or_restarting(self):
+        self.lease.owned.side_effect = [True, False]
+        self.lease.restore.side_effect = lambda: setattr(self.lease, "upstream", None)
+        self.drive((0, "smart"), (2, "tick"), (5, "tick"), (65, "tick"),
+                   (70, "v4"), (72, "keep"), (80, "tick"))
+        self.lease.acquire.assert_called_once()
+        self.guard.confirm.assert_called_once()
+        self.assertEqual(self.relay.switch.await_args_list, [
+            call("smart", UPSTREAM), call("v4", UPSTREAM), call(None)])
+        self.clash.restore.assert_called_once()
+        self.assertIn("保留现有连接", self.messages)
+
+    def test_restart_gap_does_not_go_direct_then_recovers_from_handoff(self):
+        self.lease.owned.side_effect = [True, False, False, True]
+        nc.current_upstream.side_effect = [UPSTREAM, None, UPSTREAM, UPSTREAM, None, None]
+        self.lease.acquire.side_effect = lambda *a, **k: setattr(
+            self.lease, "upstream", UPSTREAM if self.clock() == START else None)
+        self.drive((0, "smart"), (1, "tick"), (3, "tick"), (4, "tick"), (5, "tick"), (9, "tick"))
+        self.assertEqual([s.via for s in self.active], ["IPv6", "沿用系统代理", "直连 · IPv6 优先"])
+        self.assertEqual(self.relay.switch.await_args_list, [
+            call("smart", UPSTREAM), call("smart", None), call(None)])
+
+    def test_tunnel_policy_refresh_and_no_smart_selector_changes(self):
+        nc.tunnel_route.side_effect = ["v4", "unknown", "dual", "none"]
+        self.drive((0, "smart"), (5, "tick"), (16, "tick"), (35, "tick"), (61, "tick"))
+        self.assertEqual(nc.tunnel_route.call_count, 4)
+        self.clash.apply.assert_called_once_with("smart")
+        self.assertEqual(self.relay.tunnel, "none")
+        self.assertEqual(self.relay.switch.await_args_list, [call("smart", UPSTREAM), call(None)])
+
+    def test_tunnel_does_not_override_explicit_force(self):
+        nc.tunnel_route.return_value = "v4"
+        self.drive((0, "smart"), (1, "v6"), (2, "keep"), (120, "tick"))
+        self.clash.apply.assert_called_once_with("v6")
+        self.guard.confirm.assert_called_once()
+
+    def test_manual_change_stays_manual_after_health_timer(self):
+        self.clash.check.side_effect = nc.ManualSelection()
+        self.drive((0, "smart"), (2, "tick"), (70, "tick"), (150, "tick"))
+        self.clash.apply.assert_called_once_with("smart")
+        nc.ClashLink.assert_called_once_with(UPSTREAM)
+        self.assertIn("手动", self.messages)
+        self.assertEqual(self.relay.switch.await_args_list, [call("smart", UPSTREAM), call(None)])
 
     def test_clash_unavailable_never_switches_to_direct(self):
         nc.ClashLink.side_effect = nc.ClashError("无法控制 Clash")

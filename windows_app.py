@@ -33,6 +33,8 @@ from PIL import Image, ImageDraw, ImageTk
 import pystray
 
 from net_control import Network, State
+from network_log import NetworkLog
+from desktop_core import RECONNECT_QUESTION
 from net_relay import LABELS, MODES
 import config as cfgmod
 import sso_core as core
@@ -173,11 +175,12 @@ class App:
     def __init__(self, minimized=False):
         self.cfg = cfgmod.load()
         self.out = queue.Queue()
-        self.monitor = Monitor(self.out)
+        diagnostics = NetworkLog(cfgmod.BASE_DIR)
+        self.monitor = Monitor(self.out, diagnostics)
         self.icon = None
         self._img_brand = None
         self.minimized = minimized
-        self.net = Network(self.out)
+        self.net = Network(self.out, diagnostics)
         self.net_state = State("smart")
         self.net_busy = False
         self.closing = False
@@ -287,6 +290,8 @@ class App:
         self.keep.grid_remove()
 
     def _set_mode(self, mode):
+        # 分段按钮在回调前已高亮候选项。直到后台确认生效，显示实际模式。
+        self.mode_choice.set(LABELS.get(self.net_state.mode, ""))
         if self.net_busy or self.closing or mode == self.net_state.mode:
             return
         if mode in ("v4", "v6"):
@@ -295,7 +300,6 @@ class App:
             if not self._confirm(f"启用{LABELS[mode]}后，整台电脑将阻断非回环 {blocked} 流量。\n"
                                  "远控、校园网认证及 DNS 可能断开。\n\n"
                                  "启用后请在倒计时内点「保留」，否则自动恢复。"):
-                self._display_mode(self.net_state)
                 return
         self.net_busy = True
         self.mode_choice.configure(state="disabled")
@@ -305,6 +309,7 @@ class App:
     def _display_mode(self, state):
         self.net_busy = False
         self.net_state = state
+        self.monitor.set_mode(state.mode)
         self.mode_choice.configure(state="normal")
         self.mode_choice.set(LABELS.get(state.mode, ""))
         self.keep.grid_remove()
@@ -565,7 +570,7 @@ class App:
         if self.icon:
             self.icon.update_menu()
 
-    def save_settings(self):
+    def save_settings(self, *, wake=True):
         try:
             val = float(self.ent_interval.get().strip())
             if self._unit_cache == "小时":
@@ -585,11 +590,19 @@ class App:
             return
         self.cfg = cfg
         self.log("设置已保存 · 每 %d 分钟检查一次" % cfg["interval_minutes"])
-        self.monitor.trigger()
+        if wake:
+            self.monitor.trigger()
+        return True
 
-    def reconnect_now(self):
-        # save_settings 已唤醒监控线程，避免重复提交认证。
-        self.save_settings()
+    def reconnect_now(self, *, save=True):
+        if self.net_busy or self.closing or (save and not self.save_settings(wake=False)):
+            return
+        if self.monitor.offer_smart():
+            self._show()
+            if messagebox.askyesno(APP_TITLE, RECONNECT_QUESTION, parent=self.root, default="no"):
+                self._set_mode("smart")
+                return
+        self.monitor.trigger()
 
     def do_logout(self):
         if not self._confirm("确定断开当前校园网连接？\n连接可能中断，后台自动联网仍会尝试重连。"):
@@ -623,7 +636,7 @@ class App:
         self._notify("仍在后台运行", "关闭窗口只是收进托盘")
 
     def tray_reconnect(self, *a):
-        self.monitor.trigger()
+        self.out.put(("reconnect", None))
 
     def tray_toggle_autostart(self, *a):
         self.out.put(("toggle", None))
@@ -751,6 +764,8 @@ class App:
                     self._show()
                 elif kind == "mode":
                     self._set_mode(data)
+                elif kind == "reconnect":
+                    self.reconnect_now(save=False)
                 elif kind == "check_update":
                     self._check_update()
                 elif kind == "update_result":

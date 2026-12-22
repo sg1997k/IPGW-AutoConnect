@@ -17,6 +17,7 @@
 """
 
 import re
+import errno
 import json
 import time
 import base64
@@ -101,18 +102,38 @@ def _open(opener, request, timeout):
         raise
 
 
-def _request_error(stage, ex):
+_DETAILS = {
+    "certificate": "服务器证书校验失败", "dns": "域名解析失败", "timeout": "请求超时",
+    "blocked": "网络访问受限", "unreachable": "网络不可达", "refused": "连接被拒绝",
+    "reset": "连接中断", "invalid": "响应格式异常", "network": "网络或服务异常",
+}
+
+
+def _error_code(ex):
     # 异常文本可能包含带票据的 URL、响应正文或代理信息。
     reason = ex.reason if isinstance(ex, urllib.error.URLError) else ex
     if isinstance(reason, ssl.SSLCertVerificationError):
-        detail = "服务器证书校验失败"
-    elif isinstance(reason, socket.gaierror):
-        detail = "域名解析失败"
-    elif isinstance(reason, TimeoutError):
-        detail = "请求超时"
-    else:
-        detail = "网络或服务异常"
-    return "%s（%s）" % (stage, detail)
+        return "certificate"
+    if isinstance(reason, socket.gaierror):
+        return "dns"
+    code = getattr(reason, "errno", None)
+    if isinstance(reason, TimeoutError) or code in (errno.ETIMEDOUT, 10060):
+        return "timeout"
+    if isinstance(reason, PermissionError) or code in (errno.EACCES, errno.EPERM, 10013):
+        return "blocked"
+    if code in (errno.ENETUNREACH, errno.EHOSTUNREACH, 10051, 10065):
+        return "unreachable"
+    if isinstance(reason, ConnectionRefusedError):
+        return "refused"
+    if isinstance(reason, ConnectionError):
+        return "reset"
+    if isinstance(reason, (HTTPException, ValueError)):
+        return "invalid"
+    return "network"
+
+
+def _request_error(stage, ex):
+    return "%s（%s）" % (stage, _DETAILS[_error_code(ex)])
 
 
 def _get(opener, url, referer=None, timeout=TIMEOUT) -> str:
@@ -182,7 +203,7 @@ def query_status(username: str = None) -> dict:
             raise ValueError("状态响应格式无效")
     except (OSError, HTTPException, ValueError) as ex:
         return {"state": "unknown", "online": False, "info": None,
-                "error": "校园网状态接口未返回有效响应（%s）" % type(ex).__name__}
+                "reason": _error_code(ex), "error": _request_error("网关未返回有效响应", ex)}
 
     error = data.get("error")
     if error == "ok" and data.get("user_name"):
@@ -204,12 +225,15 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def internet_available():
     """通过系统网络路径验证 HTTPS 204；不携带校园网凭据或 Cookie。"""
-    url = "https://connectivitycheck.platform.hicloud.com/generate_204"
-    try:
-        with _open(urllib.request.build_opener(_NoRedirect()), url, timeout=4) as reply:
-            return reply.status == 204 and not reply.read(1)
-    except (OSError, HTTPException, ValueError):
-        return False
+    for url in ("https://connectivitycheck.platform.hicloud.com/generate_204",
+                "https://www.gstatic.com/generate_204"):
+        try:
+            with _open(urllib.request.build_opener(_NoRedirect()), url, timeout=4) as reply:
+                if reply.status == 204 and not reply.read(1):
+                    return True
+        except (OSError, HTTPException, ValueError):
+            continue
+    return False
 
 
 @contextmanager
@@ -359,35 +383,42 @@ class Connection:
     message: str
     info: dict = field(default_factory=dict)
     restored: bool = False
+    reason: str = ""
 
 
-def check_connection(username, password, ac_id=1, wait_sec=20):
+def check_connection(username, password, ac_id=1, wait_sec=20, *, mode=None):
     def observed(status):
         if status["online"]:
-            return Connection("online", "校园网已认证", status["info"])
-        return Connection(status["state"], status["error"])
+            return Connection("online", "校园网已认证", status["info"], reason="ok")
+        reason = status.get("reason", status["state"])
+        if mode == "v6" and status["state"] == "unknown":
+            detail = _DETAILS.get(reason, "状态待确认")
+            return Connection("unknown", f"网关{detail}，可切回智能选择重试", reason=reason)
+        return Connection(status["state"], status["error"], reason=reason)
 
     status = query_status(username)
     if status["state"] in ("online", "other"):
         return observed(status)
     if internet_available():
-        return Connection("reachable", "互联网可用，校园网认证状态待确认")
+        message = ("强制 IPv6 下校园网认证待确认" if mode == "v6"
+                   else "互联网可用，校园网认证状态待确认")
+        return Connection("reachable", message, reason=status.get("reason", status["state"]))
     if status["state"] != "offline":
         return observed(status)
 
     with _authentication_slot() as acquired:
         if not acquired:
-            return Connection("unknown", "等待其他实例完成校园网认证")
+            return Connection("unknown", "等待其他实例完成校园网认证", reason="busy")
         status = query_status(username)
         if status["state"] != "offline":
             return observed(status)
         ok, message = login(username, password, ac_id)
         if not ok:
-            return Connection("failed", message)
+            return Connection("failed", message, reason="offline")
         status = _wait_for_session(username, wait_sec)
         if status["online"]:
-            return Connection("online", "校园网认证已恢复", status["info"], restored=True)
-        return Connection("pending", "认证已提交，等待网关确认")
+            return Connection("online", "校园网认证已恢复", status["info"], restored=True, reason="ok")
+        return Connection("pending", "认证已提交，等待网关确认", reason=status.get("reason", status["state"]))
 
 
 def ensure_online(username: str, password: str, ac_id: int = 1,
