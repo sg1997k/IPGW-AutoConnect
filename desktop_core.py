@@ -10,6 +10,7 @@ import sso_core as core
 
 SINGLE_PORT = 47321
 UPDATE_PERIOD = 24 * 3600
+WATCH_SECONDS = 60
 RECONNECT_QUESTION = ("强制 IPv6 可能阻断校园网认证。切回智能选择并立即重试吗？\n\n"
                       "切回后允许使用 IPv4。选择「否」会保留强制 IPv6 并重新检查。")
 
@@ -31,22 +32,36 @@ def acquire_single_instance():
         return None
 
 
-def check_configured_connection(cfg, mode=None):
-    if not cfg.get("username") or not cfg.get("password"):
-        return core.Connection("idle", "尚未填写账号密码")
+def check_configured_connection(cfg, mode=None, *, progress=None, current=None):
     try:
-        return core.check_connection(cfg["username"], cfg["password"], int(cfg.get("ac_id", 1)), mode=mode)
+        return core.check_connection(cfg.get("username"), cfg.get("password"), int(cfg.get("ac_id", 1)),
+                                     mode=mode, progress=progress, current=current)
     except Exception as ex:
         return core.Connection("unknown", "状态检查暂时失败（%s）" % type(ex).__name__)
 
 
 def next_check(state, failures, interval):
-    if state in ("failed", "pending", "unknown"):
+    if state in ("failed", "pending", "unknown", "other", "idle"):
         failures += 1
-        first = 15 if state == "unknown" else 60
-        cap = min(900, interval * 60) if state == "unknown" else 900
+        first = 15 if state in ("unknown", "pending") else 60
+        cap = 900 if state == "failed" else WATCH_SECONDS
         return min(first * 2 ** min(failures - 1, 6), cap), failures
     return interval * 60, 0
+
+
+def _wait_or_recheck(wait, seconds, connected):
+    # 定期更新账号详情，期间只探测外网。长时间认证退避期间也能及时发现恢复。
+    while seconds > WATCH_SECONDS:
+        if wait(WATCH_SECONDS):
+            return
+        try:
+            if core.internet_available() != connected:
+                return
+        except Exception:
+            # 交给完整检查处理异常，不让短探测终止后台线程。
+            return
+        seconds -= WATCH_SECONDS
+    wait(seconds)
 
 
 class Monitor(threading.Thread):
@@ -73,7 +88,12 @@ class Monitor(threading.Thread):
             self.trigger()
 
     def offer_smart(self):
-        return self.mode == "v6" and self.last_state in ("unknown", "failed", "reachable", "pending")
+        return self.mode == "v6" and self.last_state in ("unknown", "failed", "pending")
+
+    def _wait_for_check(self, seconds, connected):
+        def wait(delay):
+            return self._wake.wait(delay) or self._stopping.is_set()
+        _wait_or_recheck(wait, seconds, connected)
 
     def run(self):
         failures = 0
@@ -83,25 +103,37 @@ class Monitor(threading.Thread):
             cfg = cfgmod.load()
             interval = max(1, int(cfg.get("interval_minutes", 3)))
             mode = self.mode
-            result = check_configured_connection(cfg, mode)
-            if mode != self.mode or self._stopping.is_set():
+
+            def current():
+                return mode == self.mode and not self._stopping.is_set() and not self._wake.is_set()
+
+            def progress(state):
+                if current() and (state != "online" or self.last_state not in ("online", "reachable")):
+                    self.out.put((state, {}))
+
+            result = check_configured_connection(cfg, mode, progress=progress, current=current)
+            if not current():
                 continue  # 切换期间得到的旧结果不能覆盖新模式的状态。
             if self.log:
                 self.log(模式=mode or "off", 认证="restored" if result.restored else result.state,
-                         网关=result.reason)
-            self.out.put((result.state, result.info if result.state == "online" else result.message))
-            current = mode, result.state, result.reason
-            if previous != current or result.restored:
+                         网关=result.reason, **({"查询": result.path} if result.path else {}))
+            connected = result.state in ("online", "reachable")
+            if connected:
+                self.out.put(("online", result.info if result.state == "online" else {}))
+            else:
+                self.out.put((result.state, result.message))
+            signature = (mode, "online") if connected else (mode, result.state, result.reason)
+            if previous != signature or result.restored:
                 self.out.put(("log", result.message))
                 if result.restored:
                     self.out.put(("notify", ("已重新连上", result.message)))
                 elif result.state == "failed":
                     self.out.put(("notify", ("校园网认证失败", result.message)))
-            previous = current
+            previous = signature
             self.last_state = result.state
             wait, failures = next_check(result.state, failures, interval)
             if not self._stopping.is_set():
-                self._wake.wait(wait)
+                self._wait_for_check(wait, connected)
 
 
 def run_headless():
@@ -141,12 +173,13 @@ def _run_headless_loop():
     while True:
         cfg = cfgmod.load()
         interval = max(1, int(cfg.get("interval_minutes", 3)))
-        result = check_configured_connection(cfg)
+        result = (check_configured_connection(cfg) if cfg.get("username") and cfg.get("password")
+                  else core.Connection("idle", "尚未填写账号密码"))
         wait, failures = next_check(result.state, failures, interval)
         if result.state == "idle":
             wait = 30
         _log("%s · %d 秒后检查" % (result.message, wait))
-        _t.sleep(wait)
+        _wait_or_recheck(_t.sleep, wait, result.state in ("online", "reachable"))
 
 
 # ================================================================ 入口

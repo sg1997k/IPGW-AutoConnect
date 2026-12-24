@@ -9,7 +9,7 @@ import threading
 import time
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QActionGroup, QDesktopServices, QIcon, QPixmap
+from PySide6.QtGui import QActionGroup, QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout,
                                QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit,
                                QPushButton, QSpinBox, QSystemTrayIcon, QToolButton,
@@ -23,11 +23,10 @@ from desktop_core import Monitor, UPDATE_PERIOD, _listen_show_requests, single_i
 from net_control import Network, State
 from network_log import NetworkLog
 from desktop_core import RECONNECT_QUESTION
+from desktop_view import BAD, OK, WARN, STATUS, status_detail, update_label
 from net_relay import LABELS
 
 ASSETS = Path(__file__).resolve().parent / "assets"
-STATUS = {"online": "已认证在线", "offline": "已掉线", "unknown": "待确认", "idle": "待配置",
-          "pending": "待确认", "other": "其他账号在线", "reachable": "网络可用", "failed": "认证失败"}
 STYLE = """
 QWidget { color: #16222F; font-size: 14px; }
 QWidget#home { background: #F3F6FA; }
@@ -47,6 +46,10 @@ QPushButton#primary { background: #00539C; color: white; border: none; }
 QPushButton#primary:hover { background: #003F78; }
 QPushButton#danger { color: #AD3429; }
 QPushButton:disabled { color: #708295; }
+QPushButton#update { background: transparent; border-color: #84B5D9; color: white;
+  min-height: 26px; padding: 0 8px; font-size: 12px; }
+QPushButton#update:hover { background: #003D74; }
+QPushButton#update:disabled { color: #DBE5F1; }
 QToolButton#more { color: white; border: none; font-weight: bold; font-size: 20px; }
 QToolButton::menu-indicator { image: none; }
 QPlainTextEdit { font-size: 12px; color: #526780; background: white; border: none; }
@@ -73,6 +76,23 @@ def button(text, callback, kind=""):
     widget.setObjectName(kind)
     widget.clicked.connect(lambda: callback())
     return widget
+
+
+def tray_icon(color):
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.transparent)
+    with QPainter(pixmap) as painter:
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(1, 1, 62, 62)
+        painter.setPen(QPen(Qt.white, 4, Qt.SolidLine, Qt.RoundCap))
+        for radius in (11, 19, 27):
+            painter.drawArc(32 - radius, 43 - radius, 2 * radius, 2 * radius, 40 * 16, 100 * 16)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(Qt.white)
+        painter.drawEllipse(28, 39, 8, 8)
+    return QIcon(pixmap)
 
 
 def card(parent, stretch=0):
@@ -131,6 +151,9 @@ class Window(QWidget):
         title = QLabel("校园网")
         title.setObjectName("heading")
         bar.addWidget(title, 1)
+        self.update_button = button(update_label(self.notified), lambda: self.check(True), "update")
+        self.update_button.setMinimumWidth(92)
+        bar.addWidget(self.update_button)
         self.more = QToolButton()
         self.more.setObjectName("more")
         self.more.setText("···")
@@ -207,7 +230,8 @@ class Window(QWidget):
         self.updates = menu.addAction("检查更新", lambda: self.check(True))
         menu.addAction("退出", self.quit)
         self.more.setMenu(menu)
-        self.tray = QSystemTrayIcon(self.windowIcon(), self)
+        self.tray_icons = {color: tray_icon(color) for color in (OK, BAD, WARN)}
+        self.tray = QSystemTrayIcon(self.tray_icons[WARN], self)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self.activate)
         if not self.preview:
@@ -271,7 +295,7 @@ class Window(QWidget):
         self.monitor.trigger()
 
     def logout(self):
-        if QMessageBox.question(self, NAME, "确定断开当前校园网连接？后台守护仍会尝试重连。") != QMessageBox.Yes:
+        if QMessageBox.question(self, NAME, "确定注销当前校园网账号？后台守护仍会尝试重连。") != QMessageBox.Yes:
             return
 
         def work():
@@ -280,8 +304,10 @@ class Window(QWidget):
             except Exception:
                 ok = False
             if ok:
-                self.out.put(("offline", {}))
-            self.out.put(("log", "已注销" if ok else "网关未确认注销，请检查连接。"))
+                self.out.put(("log", "校园网账号已注销，正在检查网络"))
+                self.monitor.trigger()
+            else:
+                self.out.put(("log", "网关未确认注销，请检查连接。"))
         threading.Thread(target=work, daemon=True).start()
 
     def select(self, mode):
@@ -313,7 +339,7 @@ class Window(QWidget):
         self.monitor.set_mode(state.mode)
         self.busy = False
         self.refresh_buttons()
-        self.tray.setToolTip(f"{NAME} · {LABELS.get(state.mode, '校园网守护')}")
+        self.tray_title()
         self.log(state.message)
         if state.message and state.mode != "smart" and not self.isVisible():
             self.notify("网络模式", state.message)
@@ -326,9 +352,13 @@ class Window(QWidget):
         QTimer.singleShot(3600000, self.auto_check)
 
     def check(self, manual):
+        if self.closing:
+            return
         self.manual |= manual
         self.updates.setEnabled(not self.manual)
-        if self.checking or self.closing:
+        self.update_button.setEnabled(not self.manual)
+        self.update_button.setText(update_label(self.notified, True))
+        if self.checking:
             return
         self.checking = True
         self.last_check = int(time.time())
@@ -347,41 +377,43 @@ class Window(QWidget):
     def checked(self, result):
         manual = self.manual
         self.manual = self.checking = False
-        self.updates.setEnabled(True)
         if self.closing:
             return
+        previous = self.notified
+        if not isinstance(result, str):
+            version = result.version if result.is_newer(VERSION) else ""
+            if version != (previous or ""):
+                self.notified = version
+                config.remember_update("NotifiedVersion", version)
+        self.updates.setEnabled(True)
+        self.update_button.setEnabled(True)
+        self.update_button.setText(update_label(self.notified))
         if isinstance(result, str):
             if manual:
                 QMessageBox.warning(self, "检查更新", result)
         elif not result.is_newer(VERSION):
             if manual:
                 QMessageBox.information(self, "检查更新", f"当前已是最新版本 {VERSION}。")
-        elif manual or self.notified != result.version:
-            self.notified = result.version
-            config.remember_update("NotifiedVersion", result.version)
+        elif manual or previous != result.version:
             if not manual:
-                self.notify("发现新版本 " + result.version, "在菜单中选择「检查更新」查看详情。")
+                self.notify("发现新版本 " + result.version, "点击主窗口顶部的新版按钮查看详情。")
             elif QMessageBox.question(self, "检查更新", f"发现新版本 {result.version}，打开 GitHub 发布页？") == QMessageBox.Yes:
                 if not QDesktopServices.openUrl(QUrl(result.url)):
                     QMessageBox.warning(self, NAME, f"无法打开浏览器。\n{result.url}")
 
+    def tray_title(self, traffic=None):
+        title = f"{NAME} · {self.status.text()} · {LABELS.get(self.state.mode, '校园网守护')}"
+        if traffic is not None:
+            title += f" · {sum(traffic.values()) / 1024**2:.1f} MiB"
+        self.tray.setToolTip(title)
+
     def show_status(self, kind, data):
-        color = "#148556" if kind == "online" else "#AD3429" if kind in ("failed", "offline") else "#956519"
+        label, color = STATUS[kind]
         self.status.setStyleSheet(f"color: {color}; font-weight: bold;")
-        self.status.setText(STATUS[kind])
-        details = []
-        if kind == "online" and isinstance(data, dict):
-            try:
-                details.append("上线 " + datetime.fromtimestamp(int(data["add_time"])).strftime("%m-%d %H:%M"))
-            except (KeyError, TypeError, ValueError, OverflowError, OSError):
-                pass
-            if str(data.get("online_device_total", "")).isdigit():
-                details.append(f"设备 {data['online_device_total']}")
-            try:
-                details.append(f"余 {int(data['remain_bytes']) / 1024**3:.2f} GiB")
-            except (KeyError, ValueError, TypeError, OverflowError):
-                pass
-        self.detail.setText(data if isinstance(data, str) else " · ".join(details))
+        self.status.setText(label)
+        self.detail.setText(status_detail(kind, data))
+        self.tray.setIcon(self.tray_icons[color])
+        self.tray_title()
 
     def poll(self):
         if self.state.deadline:
@@ -406,8 +438,7 @@ class Window(QWidget):
             elif key == "network":
                 self.display(data)
             elif key == "traffic" and self.state.mode:
-                total = sum(data.values()) / 1024 ** 2
-                self.tray.setToolTip(f"{NAME} · {LABELS[self.state.mode]} · {total:.1f} MiB")
+                self.tray_title(data)
             elif key == "release":
                 self.checked(data)
             elif key == "log":

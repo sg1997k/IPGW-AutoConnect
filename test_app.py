@@ -1,4 +1,5 @@
 import unittest
+import queue
 import sys
 
 if sys.platform != "win32":
@@ -39,14 +40,18 @@ class TestSettings(unittest.TestCase):
         self.assertEqual(self.view.cfg["username"], "test")
         self.view.monitor.trigger.assert_called_once()
 
-    def test_invalid_gateway_fields_keep_ui_alive(self):
-        app.App._status(self.view, True, {"remain_bytes": "NaN", "add_time": "invalid"})
-        self.view.lbl_detail.configure.assert_called_once()
-
     @patch.object(app.core, "logout", return_value={"error": "request_failed"})
     def test_failed_logout_does_not_report_offline(self, logout):
         app.App._logout_worker(self.view)
         self.assertEqual(self.view.out.put.call_args.args[0][0], "log")
+        self.view.monitor.trigger.assert_not_called()
+
+    @patch.object(app.core, "logout", return_value={"error": "ok"})
+    def test_logout_rechecks_internet_before_reporting_offline(self, logout):
+        app.App._logout_worker(self.view)
+        self.assertEqual(self.view.out.put.call_count, 1)
+        self.assertEqual(self.view.out.put.call_args.args[0][0], "log")
+        self.view.monitor.trigger.assert_called_once()
 
     def test_quitting_restores_network_before_destroy(self):
         self.view.closing = False
@@ -77,6 +82,44 @@ class TestSettings(unittest.TestCase):
         self.view.monitor.trigger.assert_called_once()
 
 
+class TestStatus(unittest.TestCase):
+    def setUp(self):
+        self.view = app.App.__new__(app.App)
+        self.view.net_state = app.State("smart")
+        self.view.out = queue.Queue()
+        for field in ("root", "lbl_status", "lbl_detail", "badge", "icon"):
+            setattr(self.view, field, Mock())
+
+    def show(self, event, data, title, color, icon):
+        view = self.view
+        view.out.put((event, data))
+        view.out.put(("traffic", {"v6": 2048}))
+        view._poll()
+        view.lbl_status.configure.assert_called_with(text="● " + title, text_color=color)
+        view.badge.configure.assert_called_with(text=" " + title + " ", fg_color=color)
+        self.assertIs(view.icon.icon, icon)
+        self.assertIn(title, view.icon.title)
+        self.assertIn("智能选择", view.icon.title)
+        return view.lbl_detail.configure.call_args.kwargs["text"]
+
+    def test_stale_details_cleared_on_reachable_or_empty_online(self):
+        for kind, data in (("reachable", "互联网可用，校园网认证状态待确认"), ("online", {})):
+            text = self.show("online", {"remain_bytes": 1024**3}, "已联网", app.OK, app.ICON_ON)
+            self.assertIn("1.00 GiB", text)
+            self.assertEqual(self.show(kind, data, "已联网", app.OK, app.ICON_ON), "")
+
+    def test_invalid_gateway_fields_keep_ui_alive(self):
+        data = {"remain_bytes": "NaN", "add_time": "invalid"}
+        self.assertEqual(self.show("online", data, "已联网", app.OK, app.ICON_ON), "")
+
+    def test_reconnect_offline_and_recovery(self):
+        for kind in ("pending", "reconnecting"):
+            self.assertEqual(self.show(kind, "", "正在重连", app.WARN, app.ICON_WARN), "")
+        for kind in ("failed", "offline", "other", "unknown"):
+            self.show(kind, "", "未联网", app.BAD, app.ICON_OFF)
+        self.show("online", {}, "已联网", app.OK, app.ICON_ON)
+
+
 @patch.object(app, "_remember_update")
 @patch.object(app, "messagebox")
 class TestUpdateUI(unittest.TestCase):
@@ -100,6 +143,9 @@ class TestUpdateUI(unittest.TestCase):
         self.view._notify.assert_not_called()
         app.App._update_result(self.view, self.new)
         app.App._update_result(self.view, self.new)
+        self.view.update_button.configure.assert_called_with(text="新版 9.0.0", state="normal")
+        app.App._update_result(self.view, "暂时不可用")
+        self.view.update_button.configure.assert_called_with(text="新版 9.0.0", state="normal")
         self.view._notify.assert_called_once()
         remember.assert_called_once_with("NotifiedVersion", self.new.version)
         self.assertEqual(box.mock_calls, [])
@@ -124,12 +170,27 @@ class TestUpdateUI(unittest.TestCase):
     def test_manual_and_auto_share_one_request(self, box, remember):
         with patch.object(app.threading, "Thread") as thread:
             app.App._check_update(self.view, manual=False)
+            self.view.update_button.configure.assert_called_with(text="检查中…", state="normal")
             app.App._check_update(self.view)
+            self.view.update_button.configure.assert_called_with(text="检查中…", state="disabled")
             thread.return_value.start.assert_called_once()
             self.assertTrue(self.view.manual_update)
             with patch.object(app.update_check, "fetch_latest", return_value=self.new):
                 thread.call_args.kwargs["target"]()
             self.view.out.put.assert_called_once_with(("update_result", self.new))
+
+    def test_header_button_starts_manual_check_and_remembers_new_release(self, box, remember):
+        self.view.notified_version = self.new.version
+        self.view.connection_label = "待检测"
+        with patch.object(app, "ctk") as widgets, patch.object(app, "load_brand"), patch.object(app, "load_lab_logo"):
+            app.App._build_header(self.view)
+            args = widgets.CTkButton.call_args.kwargs
+            self.assertEqual(args["text"], "新版 9.0.0")
+            args["command"]()
+            self.view._check_update.assert_called_once_with()
+        app.App._update_result(self.view, app.update_check.Release(app.APP_VER, ""))
+        self.view.update_button.configure.assert_called_with(text="检查更新", state="normal")
+        remember.assert_called_once_with("NotifiedVersion", "")
 
     def test_quit_suppresses_late_results(self, box, remember):
         self.view.closing = True

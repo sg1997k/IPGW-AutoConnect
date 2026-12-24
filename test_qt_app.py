@@ -79,6 +79,63 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(ask.call_count, 2)
             self.assertTrue(w.net.commands.empty())
 
+    def test_connection_status_and_tray(self):
+        w = self.window
+        w.out.put(("online", {"remain_bytes": 1024**3}))
+        w.poll()
+        self.assertIn("1.00 GiB", w.detail.text())
+        for key, value, label, color in [
+            ("reachable", "互联网可用，校园网认证状态待确认", "已联网", qt.OK),
+            ("reconnecting", "", "正在重连", qt.WARN), ("pending", "", "正在重连", qt.WARN),
+            ("unknown", "", "未联网", qt.BAD), ("failed", "", "未联网", qt.BAD),
+            ("offline", "", "未联网", qt.BAD), ("other", "", "未联网", qt.BAD),
+            ("online", {}, "已联网", qt.OK),
+        ]:
+            w.out.put((key, value))
+            w.out.put(("traffic", {"v4": 1234}))
+            w.poll()
+            self.assertEqual(w.status.text(), label)
+            self.assertIn(color, w.status.styleSheet())
+            self.assertEqual(w.detail.text(), "")
+            self.assertIn(label, w.tray.toolTip())
+            self.assertEqual(w.tray.icon().cacheKey(), w.tray_icons[color].cacheKey())
+            self.assertFalse(w.tray.icon().isNull())
+
+    def test_logout_rechecks_network_without_assuming_offline(self):
+        w = self.window
+        w.show_status("online", {})
+        with patch.object(qt.QMessageBox, "question", return_value=qt.QMessageBox.Yes), \
+                patch.object(qt.threading, "Thread") as thread, patch.object(w.monitor, "trigger") as trigger, \
+                patch.object(qt.sso_core, "logout", return_value={"error": "ok"}):
+            w.logout()
+            thread.call_args.kwargs["target"]()
+            trigger.assert_called_once()
+            w.poll()
+            self.assertEqual(w.status.text(), "已联网")
+
+    def test_header_shares_requests_with_menu_and_preserves_available_update(self):
+        w = self.window
+        release = qt.update_check.Release("9.0.0", "https://github.com/sg1997k/IPGW-AutoConnect/releases")
+        self.assertTrue(w.update_button.isVisible())
+        self.assertEqual(w.update_button.text(), "检查更新")
+        with patch.object(qt.config, "remember_update"), patch.object(qt.threading, "Thread") as thread, \
+                patch.object(qt.QMessageBox, "question", return_value=qt.QMessageBox.No) as ask:
+            w.check(False)
+            self.assertEqual(w.update_button.text(), "检查中…")
+            w.update_button.click()
+            self.assertFalse(w.update_button.isEnabled())
+            self.assertFalse(w.updates.isEnabled())
+            thread.return_value.start.assert_called_once()
+            w.checked(release)
+            ask.assert_called_once()
+            self.assertTrue(w.update_button.isEnabled())
+            self.assertTrue(w.updates.isEnabled())
+            self.assertEqual(w.update_button.text(), "新版 9.0.0")
+            w.checked("临时离线")
+            self.assertEqual(w.update_button.text(), "新版 9.0.0")
+            w.checked(qt.update_check.Release(qt.VERSION, ""))
+            self.assertEqual(w.update_button.text(), "检查更新")
+
     def test_stable_update_does_not_open_browser_without_permission(self):
         w = self.window
         release = qt.update_check.Release("9.0.0", "https://github.com/sg1997k/IPGW-AutoConnect/releases")
@@ -87,6 +144,7 @@ class DesktopTests(unittest.TestCase):
              patch.object(qt.QMessageBox, "question", return_value=qt.QMessageBox.No):
             w.checked(release)
             w.checked(release)
+            self.assertEqual(w.update_button.text(), "新版 9.0.0")
             notify.assert_called_once()
             w.manual = True
             w.checked(release)

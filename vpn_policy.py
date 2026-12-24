@@ -75,22 +75,31 @@ def _windows_lookup():
     return lookup
 
 
-def _unix_lookup():
-    mac = sys.platform == "darwin"
-    tool = "/sbin/route" if mac else shutil.which("ip", path="/usr/sbin:/sbin:/usr/bin:/bin")
-    if not tool:
-        raise OSError
+def _unix_run(args, timeout):
     env = dict(os.environ, LC_ALL="C")
     if getattr(sys, "frozen", False):
         env.pop("LD_LIBRARY_PATH", None)
         if "LD_LIBRARY_PATH_ORIG" in env:
             env["LD_LIBRARY_PATH"] = env["LD_LIBRARY_PATH_ORIG"]
+    return subprocess.run(args, env=env, stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=timeout, encoding="utf-8", errors="replace")
+
+
+def _ip_tool():
+    tool = shutil.which("ip", path="/usr/sbin:/sbin:/usr/bin:/bin")
+    if not tool:
+        raise OSError
+    return tool
+
+
+def _unix_lookup(*, timeout=0.5):
+    mac = sys.platform == "darwin"
+    tool = "/sbin/route" if mac else _ip_tool()
 
     def lookup(ip):
         args = (["-n", "get", "-inet6" if ":" in ip else "-inet", ip] if mac else
                 ["-6" if ":" in ip else "-4", "route", "get", ip])
-        result = subprocess.run([tool, *args], env=env, stdin=subprocess.DEVNULL,
-                                capture_output=True, timeout=0.5, encoding="utf-8", errors="replace")
+        result = _unix_run([tool, *args], timeout)
         pattern = r"(?m)^\s*interface:\s*(\S+)" if mac else r"\bdev\s+(\S+)"
         match = re.search(pattern, result.stdout)
         if result.returncode or not match:

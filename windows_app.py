@@ -35,6 +35,7 @@ import pystray
 from net_control import Network, State
 from network_log import NetworkLog
 from desktop_core import RECONNECT_QUESTION
+from desktop_view import BAD, OK, WARN, STATUS, status_detail, update_label
 from net_relay import LABELS, MODES
 import config as cfgmod
 import sso_core as core
@@ -57,9 +58,6 @@ CARD = "#FFFFFF"
 TEXT = "#16222F"
 MUTED = "#6C7C8C"
 LINE = "#E3E9F0"
-OK = "#1E9E6A"
-BAD = "#C0392B"
-WARN = "#D8912A"
 
 FONT = "Microsoft YaHei UI"
 
@@ -188,6 +186,7 @@ class App:
         self.manual_update = False
         self.last_update = _update_value("LastUpdateCheck")
         self.notified_version = _update_value("NotifiedVersion")
+        self.connection_label = "待检测"
 
         self._build_window()
         self._build_tray()
@@ -264,11 +263,16 @@ class App:
                      font=ctk.CTkFont(family=FONT, size=17, weight="bold")).grid(
                          row=0, column=2, sticky="w", padx=(12, 0))
 
-        # 状态
-        self.badge = ctk.CTkLabel(hd, text=" 就绪 ", text_color="#FFFFFF",
+        self.update_button = ctk.CTkButton(
+            hd, text=update_label(self.notified_version), command=self._check_update,
+            width=92, height=28, corner_radius=8, border_width=1, border_color="#84B5D9",
+            fg_color="transparent", hover_color=PRIMARY_DK, text_color="white",
+            text_color_disabled="#DBE5F1", font=ctk.CTkFont(family=FONT, size=12, weight="bold"))
+        self.update_button.grid(row=0, column=3, sticky="e", padx=(8, 4))
+        self.badge = ctk.CTkLabel(hd, text=" " + self.connection_label + " ", text_color="#FFFFFF",
                                   fg_color="#3C7AB8", corner_radius=10, height=24,
                                   font=ctk.CTkFont(family=FONT, size=11, weight="bold"))
-        self.badge.grid(row=0, column=3, sticky="e", padx=(6, 16))
+        self.badge.grid(row=0, column=4, sticky="e", padx=(6, 16))
 
     def _build_network(self, wrap):
         card = ctk.CTkFrame(wrap, fg_color=CARD, corner_radius=12, border_width=1, border_color=LINE)
@@ -317,7 +321,7 @@ class App:
             self.keep.grid()
             self._countdown(state)
         if self.icon:
-            self.icon.title = "%s · %s" % (APP_TITLE, LABELS.get(state.mode, "校园网守护"))
+            self._tray_title()
             self.icon.update_menu()
         if state.message:
             self.log(state.message)
@@ -477,6 +481,13 @@ class App:
                       command=self.do_logout).grid(row=0, column=2, sticky="ew", padx=(5, 0))
 
     # ------------------------------------------------------------ 托盘
+    def _tray_title(self, traffic=None):
+        title = f"{APP_TITLE} · {self.connection_label} · {LABELS.get(self.net_state.mode, '校园网守护')}"
+        if traffic is not None:
+            title += f" · {sum(traffic.values()) / 1024**2:.1f} MiB"
+        if self.icon.title != title:
+            self.icon.title = title
+
     def _build_tray(self):
         def mode_item(mode):
             return pystray.MenuItem(LABELS[mode], lambda *_: self.out.put(("mode", mode)),
@@ -605,7 +616,7 @@ class App:
         self.monitor.trigger()
 
     def do_logout(self):
-        if not self._confirm("确定断开当前校园网连接？\n连接可能中断，后台自动联网仍会尝试重连。"):
+        if not self._confirm("确定注销当前校园网账号？\n连接可能中断，后台自动联网仍会尝试重连。"):
             return
         threading.Thread(target=self._logout_worker, daemon=True).start()
 
@@ -613,8 +624,8 @@ class App:
         try:
             result = core.logout(int(self.cfg.get("ac_id", 1)))
             if result.get("error") == "ok":
-                self.out.put(("offline", {}))
-                self.out.put(("log", "已注销，后台守护仍可能自动重连"))
+                self.out.put(("log", "校园网账号已注销，正在检查网络"))
+                self.monitor.trigger()
             else:
                 self.out.put(("log", "网关未确认注销，请检查当前连接"))
         except Exception:
@@ -663,6 +674,8 @@ class App:
         if self.closing:
             return
         self.manual_update |= manual
+        self.update_button.configure(text=update_label(self.notified_version, True),
+                                     state="disabled" if self.manual_update else "normal")
         if self.icon:
             self.icon.update_menu()
         if self.checking_update:
@@ -689,6 +702,13 @@ class App:
         if self.icon:
             self.icon.update_menu()
         title = f"{APP_TITLE} · 检查更新"
+        previous = self.notified_version
+        if not isinstance(result, str):
+            version = result.version if result.is_newer(APP_VER) else ""
+            if version != (previous or ""):
+                self.notified_version = version
+                _remember_update("NotifiedVersion", version)
+        self.update_button.configure(text=update_label(self.notified_version), state="normal")
         if isinstance(result, str):
             if manual:
                 messagebox.showwarning(title, result, parent=self.root)
@@ -697,11 +717,9 @@ class App:
             if manual:
                 messagebox.showinfo(title, f"当前已是最新版本 {APP_VER}。", parent=self.root)
             return
-        if manual or result.version != self.notified_version:
-            self.notified_version = result.version
-            _remember_update("NotifiedVersion", result.version)
+        if manual or result.version != previous:
             if not manual:
-                self._notify("发现新版本 " + result.version, "右键托盘图标，选择「检查更新」查看详情。")
+                self._notify("发现新版本 " + result.version, "点击主窗口顶部的新版按钮查看详情。")
             elif messagebox.askyesno(title, f"当前版本 {APP_VER}，发现新版本 {result.version}。\n\n"
                                      "打开 GitHub 发布页查看更新和下载？", parent=self.root):
                 try:
@@ -724,30 +742,6 @@ class App:
             self.txt_log.see("end")
             self.txt_log.configure(state="disabled")
         self.root.after(0, _w)
-
-    def _badge(self, text, color):
-        self.root.after(0, lambda: self.badge.configure(text=text, fg_color=color))
-
-    def _status(self, online, info=None):
-        if online:
-            self.lbl_status.configure(text="● 已认证在线", text_color=OK)
-        else:
-            self.lbl_status.configure(text="● 未连接 / 已掉线", text_color=BAD)
-        if info:
-            try:
-                t = datetime.fromtimestamp(int(info["add_time"])).strftime("%m-%d %H:%M")
-            except (KeyError, ValueError, TypeError, OSError, OverflowError):
-                t = "—"
-            dev = info.get("online_device_total", "—")
-            try:
-                rb = int(info["remain_bytes"])
-            except (KeyError, ValueError, TypeError, OverflowError):
-                rb = None
-            rem = "%.2f GiB" % (rb / 1024**3) if rb is not None else "—"
-            line = "上线 %s · 设备 %s · 余 %s" % (t, dev, rem)
-            self.lbl_detail.configure(text=line)
-        else:
-            self.lbl_detail.configure(text="")
 
     def _notify(self, title, msg):
         if self.icon:
@@ -773,10 +767,7 @@ class App:
                 elif kind == "network":
                     self._display_mode(data)
                 elif kind == "traffic" and self.icon and self.net_state.mode:
-                    mib = sum(data.values()) / 1024 ** 2
-                    title = f"{APP_TITLE} · {LABELS[self.net_state.mode]} · {mib:.1f} MiB"
-                    if self.icon.title != title:
-                        self.icon.title = title
+                    self._tray_title(data)
                 elif kind == "net_closed":
                     if self.closing:
                         if self.icon:
@@ -793,25 +784,14 @@ class App:
                     self.quit()
                 elif kind == "log":
                     self.log(data)
-                elif kind == "online":
-                    self._badge(" 在线 ", OK)
-                    self._status(True, data)
+                elif kind in STATUS:
+                    self.connection_label, color = STATUS[kind]
+                    self.badge.configure(text=" " + self.connection_label + " ", fg_color=color)
+                    self.lbl_status.configure(text="● " + self.connection_label, text_color=color)
+                    self.lbl_detail.configure(text=status_detail(kind, data))
                     if self.icon:
-                        self.icon.icon = ICON_ON
-                elif kind == "offline":
-                    self._badge(" 掉线 ", BAD)
-                    self._status(False)
-                    if self.icon:
-                        self.icon.icon = ICON_OFF
-                elif kind in ("unknown", "reachable", "pending", "other", "failed", "idle"):
-                    labels = {"unknown": "待确认", "reachable": "网络可用", "pending": "待确认",
-                              "other": "其他账号在线", "failed": "认证失败", "idle": "待配置"}
-                    color = BAD if kind == "failed" else WARN
-                    self._badge(labels[kind], color)
-                    self.lbl_status.configure(text="● " + labels[kind], text_color=color)
-                    self.lbl_detail.configure(text=data)
-                    if self.icon:
-                        self.icon.icon = ICON_OFF if kind == "failed" else ICON_WARN
+                        self.icon.icon = {OK: ICON_ON, BAD: ICON_OFF, WARN: ICON_WARN}[color]
+                        self._tray_title()
                 elif kind == "notify":
                     t, m = data
                     self._notify(t, m)

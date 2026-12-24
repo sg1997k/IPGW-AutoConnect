@@ -11,7 +11,8 @@ _VALUES = {
     "事件": {"start", "mode", "route", "manual", "unhealthy", "recovered",
              "proxy-change", "yield", "guard-warning", "stop", "error", "keep"},
     "认证": {"idle", "online", "reachable", "other", "failed", "pending", "unknown", "restored"},
-    "网关": {"ok", "dns", "timeout", "blocked", "unreachable", "refused", "reset",
+    "查询": {"physical"},
+    "网关": {"ok", "other", "dns", "timeout", "blocked", "unreachable", "refused", "reset",
              "invalid", "certificate", "network", "offline", "unknown", "busy"},
 }
 
